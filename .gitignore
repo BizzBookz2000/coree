@@ -1,0 +1,16 @@
+# build output
+desktop/build/
+desktop/dist/
+desktop/*.spec
+desktop/.venv/
+desktop/.venv-mac/
+desktop/installer_output/
+android/build/
+android/dist/
+
+# never publish the Android signing key
+*.jks
+*.keystore
+
+__pycache__/
+.DS_Store

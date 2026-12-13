@@ -1,0 +1,113 @@
+# Builds CORE E EDITOR for Mac, Windows and Android on GitHub's machines.
+# (c) 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.
+#
+# - Every push to main: builds all three; downloads are under the run's "Artifacts" (Actions tab).
+# - Push a tag like v1.0.1: also publishes a Release with the Mac .dmg, Windows .exe and Android .apk.
+# - "Run workflow" button on the Actions tab: builds on demand.
+name: Build CORE E EDITOR
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    name: Mac app (Apple Silicon)
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build CORE E EDITOR.app
+        working-directory: desktop
+        run: bash build.command noai
+      - name: Package
+        working-directory: desktop/dist
+        run: |
+          ditto -c -k --keepParent "CORE E EDITOR.app" CORE-E-EDITOR-Mac.zip
+          mv CORE-E-EDITOR.dmg CORE-E-EDITOR-Mac.dmg
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CORE-E-EDITOR-Mac
+          path: |
+            desktop/dist/CORE-E-EDITOR-Mac.dmg
+            desktop/dist/CORE-E-EDITOR-Mac.zip
+
+  windows:
+    name: Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PY_PYTHON: '3.12'   # the py launcher in build.bat picks this version
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build CORE E EDITOR.exe
+        working-directory: desktop
+        shell: cmd
+        run: call build.bat noai
+      - name: Rename
+        working-directory: desktop/dist
+        shell: bash
+        run: mv "CORE E EDITOR.exe" CORE-E-EDITOR-Windows.exe && ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CORE-E-EDITOR-Windows
+          path: desktop/dist/CORE-E-EDITOR-Windows.exe
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use your signing key (repository secret)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p android/keystore
+            echo "$KEYSTORE_B64" | base64 -d > android/keystore/core-e-editor.jks
+            echo "Signing with your saved key."
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret - this APK gets a temporary key and won't install over your current CORE E EDITOR (uninstall that first)."
+          fi
+      - name: Build APK
+        env:
+          CORE_E_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS || 'illahtainment-core-e' }}
+        run: bash android/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CORE-E-EDITOR-Android
+          path: android/dist/CORE-E-EDITOR.apk
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: CORE E EDITOR ${{ github.ref_name }}
+          body: |
+            **CORE E EDITOR** - © 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.
+
+            - **Mac** (Apple Silicon M1 and newer): `CORE-E-EDITOR-Mac.dmg` - open it and drag the app to Applications. First launch: right-click the app → Open (it isn't Apple-notarized).
+            - **Windows**: `CORE-E-EDITOR-Windows.exe` - just run it. If SmartScreen warns, click More info → Run anyway.
+            - **Android**: `CORE-E-EDITOR.apk` - copy to the phone and tap it.
+          files: out/*

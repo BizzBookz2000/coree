@@ -1,0 +1,3 @@
+# Optional: AI background removal (much better on complex photos, ~500 MB extra).
+# The app works without it and falls back to its built-in smart cut-out.
+rembg[cpu]>=2.0.50

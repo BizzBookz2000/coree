@@ -1,0 +1,456 @@
+// CORE E EDITOR - document model: layers, compositing, undo/redo, animation frames.
+// Mirrors the desktop app's model so .pie projects open in both.
+// (c) 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.
+import { newCanvas, cloneCanvas, filledCanvas, uid } from './util.js';
+
+export const UNDO_LIMIT = 30;
+
+export const BLENDS = {
+  Normal: 'source-over', Multiply: 'multiply', Screen: 'screen', Overlay: 'overlay', Darken: 'darken',
+  Lighten: 'lighten', 'Color Dodge': 'color-dodge', 'Color Burn': 'color-burn', 'Hard Light': 'hard-light',
+  'Soft Light': 'soft-light', Difference: 'difference', Exclusion: 'exclusion',
+};
+
+export class Layer {
+  constructor(name, canvas, x = 0, y = 0) {
+    this.name = name;
+    this.canvas = canvas;
+    this.x = Math.round(x);
+    this.y = Math.round(y);
+    this.visible = true;
+    this.opacity = 1;
+    this.blend = 'Normal';
+    this.locked = false;
+    this.text = null;        // text properties for editable text layers
+    this.uid = uid();        // stable id so animation frames can refer to this layer
+    this.shared = false;     // canvas also referenced by an undo step -> copy before drawing on it
+  }
+
+  get w() { return this.canvas.width; }
+  get h() { return this.canvas.height; }
+
+  clone(newUid = false) {
+    const c = Object.assign(Object.create(Layer.prototype), this);
+    c.text = this.text ? { ...this.text } : null;
+    if (newUid) c.uid = uid();
+    c.shared = true;
+    this.shared = true;
+    return c;
+  }
+
+  state() {
+    return { v: this.visible, x: this.x, y: this.y, o: Math.round(this.opacity * 1e4) / 1e4 };
+  }
+
+  setState(st) {
+    if ('v' in st) this.visible = !!st.v;
+    if ('x' in st) this.x = Math.round(st.x);
+    if ('y' in st) this.y = Math.round(st.y);
+    if ('o' in st) this.opacity = +st.o;
+  }
+
+  contains(x, y) {
+    return x >= this.x && y >= this.y && x < this.x + this.w && y < this.y + this.h;
+  }
+
+  alphaAt(x, y) {
+    const lx = Math.floor(x) - this.x, ly = Math.floor(y) - this.y;
+    if (lx < 0 || ly < 0 || lx >= this.w || ly >= this.h) return 0;
+    return this.canvas.getContext('2d').getImageData(lx, ly, 1, 1).data[3];
+  }
+}
+
+export class Doc {
+  constructor(width = 1080, height = 1080, background = '#FFFFFF') {
+    this.width = Math.round(width);
+    this.height = Math.round(height);
+    this.layers = [];
+    this.active = 0;
+    this.frames = [];          // [{delay: seconds, states: {layerUid: {v,x,y,o}}}]
+    this.currentFrame = 0;
+    this.loop = 0;             // 0 = loop forever, N = play N times
+    this.undoStack = [];
+    this.redoStack = [];
+    this.version = 0;          // bumps on any visible change
+    this.contentVersion = 0;   // bumps when pixels or frames change (not when only switching frames)
+    this.dirty = false;
+    this.name = 'Untitled';    // shown in the title bar
+    this.savedAs = null;       // {ext, name} of the last save, for quick Save
+    this._counter = 1;
+    if (background == null) {
+      this.layers.push(new Layer('Layer 1', newCanvas(this.width, this.height)));
+      this._counter = 2;
+    } else {
+      this.layers.push(new Layer('Background', filledCanvas(this.width, this.height, background)));
+    }
+  }
+
+  touch(content = true) {
+    this.version++;
+    if (content) this.contentVersion++;
+    this.dirty = true;
+  }
+
+  get activeLayer() {
+    if (!this.layers.length) return null;
+    this.active = Math.max(0, Math.min(this.active, this.layers.length - 1));
+    return this.layers[this.active];
+  }
+
+  nextName() { return 'Layer ' + this._counter++; }
+
+  // ------------------------------------------------------------ copy-on-write pixels
+  /** The layer's canvas, ready to draw on (copied first if an undo step still uses it). */
+  pixels(layer) {
+    if (layer.shared) {
+      layer.canvas = cloneCanvas(layer.canvas);
+      layer.shared = false;
+    }
+    return layer.canvas;
+  }
+
+  setPixels(layer, canvas) {
+    layer.canvas = canvas;
+    layer.shared = false;
+  }
+
+  // ------------------------------------------------------------ undo / redo
+  _snapshot() {
+    return {
+      w: this.width, h: this.height, layers: this.layers.map((l) => l.clone()), active: this.active,
+      frames: JSON.parse(JSON.stringify(this.frames)), cf: this.currentFrame, loop: this.loop,
+    };
+  }
+
+  _restore(s) {
+    this.width = s.w;
+    this.height = s.h;
+    this.layers = s.layers.map((l) => l.clone());
+    this.active = s.active;
+    this.frames = JSON.parse(JSON.stringify(s.frames));
+    this.currentFrame = s.cf;
+    this.loop = s.loop;
+    this.touch();
+  }
+
+  pushUndo() {
+    this.capture();
+    this.undoStack.push(this._snapshot());
+    if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  undo() {
+    if (!this.undoStack.length) return false;
+    this.redoStack.push(this._snapshot());
+    this._restore(this.undoStack.pop());
+    return true;
+  }
+
+  redo() {
+    if (!this.redoStack.length) return false;
+    this.undoStack.push(this._snapshot());
+    this._restore(this.redoStack.pop());
+    return true;
+  }
+
+  // ------------------------------------------------------------ layers (caller pushes undo first)
+  addLayer(layer, index = null) {
+    if (index == null) index = this.layers.length ? this.active + 1 : 0;
+    index = Math.max(0, Math.min(index, this.layers.length));
+    this.layers.splice(index, 0, layer);
+    this.active = index;
+    this.touch();
+    return layer;
+  }
+
+  addBlankLayer(name, index) {
+    return this.addLayer(new Layer(name || this.nextName(), newCanvas(this.width, this.height)), index);
+  }
+
+  deleteLayer(index) {
+    if (this.layers.length <= 1) this.layers[0] = new Layer(this.nextName(), newCanvas(this.width, this.height));
+    else this.layers.splice(index, 1);
+    this.active = index > 0 ? Math.max(0, Math.min(index - 1, this.layers.length - 1)) : 0;
+    this.touch();
+  }
+
+  duplicateLayer(index) {
+    const src = this.layers[index];
+    const c = src.clone(true);
+    c.name = src.name + ' copy';
+    c.locked = false;
+    for (const f of this.frames) if (f.states[src.uid]) f.states[c.uid] = { ...f.states[src.uid] };
+    this.layers.splice(index + 1, 0, c);
+    this.active = index + 1;
+    this.touch();
+    return c;
+  }
+
+  moveLayer(index, delta) {
+    const j = index + delta;
+    if (j < 0 || j >= this.layers.length) return;
+    [this.layers[index], this.layers[j]] = [this.layers[j], this.layers[index]];
+    this.active = j;
+    this.touch();
+  }
+
+  mergeDown(index) {
+    if (index <= 0) return;
+    const up = this.layers[index], lo = this.layers[index - 1];
+    let x0 = lo.x, y0 = lo.y, x1 = lo.x + lo.w, y1 = lo.y + lo.h;
+    if (up.visible) {
+      x0 = Math.min(x0, up.x); y0 = Math.min(y0, up.y);
+      x1 = Math.max(x1, up.x + up.w); y1 = Math.max(y1, up.y + up.h);
+    }
+    const c = newCanvas(x1 - x0, y1 - y0);
+    const g = c.getContext('2d');
+    g.drawImage(lo.canvas, lo.x - x0, lo.y - y0);
+    if (up.visible) {
+      g.globalAlpha = up.opacity;
+      g.globalCompositeOperation = BLENDS[up.blend] || 'source-over';
+      g.drawImage(up.canvas, up.x - x0, up.y - y0);
+    }
+    const dx = x0 - lo.x, dy = y0 - lo.y;  // the merged picture starts here, relative to the old lower layer
+    this.setPixels(lo, c);
+    lo.text = null;
+    this.capture();
+    for (const f of this.frames) {
+      const st = f.states[lo.uid];
+      if (st) { st.x += dx; st.y += dy; }
+    }
+    lo.x = x0; lo.y = y0;
+    this.layers.splice(index, 1);
+    this.active = index - 1;
+    this.touch();
+  }
+
+  flatten() {
+    const c = this.composite();
+    this.layers = [new Layer('Background', c)];
+    this.active = 0;
+    this.frames = [];
+    this.currentFrame = 0;
+    this.touch();
+  }
+
+  /** Draw the visible layers. `states` = {uid: state} overrides (used for other animation frames). */
+  composite(states = null, scale = 1, target = null, background = null) {
+    const w = Math.max(1, Math.round(this.width * scale)), h = Math.max(1, Math.round(this.height * scale));
+    const c = target || newCanvas(w, h);
+    const g = c.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    g.clearRect(0, 0, c.width, c.height);
+    if (background) { g.fillStyle = background; g.fillRect(0, 0, c.width, c.height); }
+    g.setTransform(c.width / this.width, 0, 0, c.height / this.height, 0, 0);
+    g.imageSmoothingQuality = 'high';
+    for (const l of this.layers) {
+      const st = states ? states[l.uid] : null;
+      const v = st && 'v' in st ? st.v : l.visible;
+      const o = st && 'o' in st ? st.o : l.opacity;
+      const x = st && 'x' in st ? st.x : l.x;
+      const y = st && 'y' in st ? st.y : l.y;
+      if (!v || o <= 0) continue;
+      g.globalAlpha = o;
+      g.globalCompositeOperation = BLENDS[l.blend] || 'source-over';
+      g.drawImage(l.canvas, x, y);
+    }
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    return c;
+  }
+
+  crop(x, y, w, h) {
+    if (w < 1 || h < 1) return;
+    this.mapPositions((l, lx, ly) => [lx - x, ly - y]);
+    this.width = Math.round(w);
+    this.height = Math.round(h);
+    this.touch();
+  }
+
+  topmostLayerAt(x, y) {
+    for (let i = this.layers.length - 1; i >= 0; i--) {
+      const l = this.layers[i];
+      if (l.visible && l.alphaAt(x, y) > 10) return i;
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------ positions in every frame
+  /** fn(layer, x, y) -> [x, y] for every layer, live and in every frame. Call before resizing layer images. */
+  mapPositions(fn) {
+    this.capture();
+    const byUid = Object.fromEntries(this.layers.map((l) => [l.uid, l]));
+    for (const f of this.frames) {
+      for (const [id, st] of Object.entries(f.states)) {
+        const l = byUid[id];
+        if (l) [st.x, st.y] = fn(l, st.x, st.y).map(Math.round);
+      }
+    }
+    for (const l of this.layers) [l.x, l.y] = fn(l, l.x, l.y).map(Math.round);
+  }
+
+  shiftLayerEverywhere(layer, dx, dy) {
+    this.capture();
+    for (const f of this.frames) {
+      const st = f.states[layer.uid];
+      if (st) { st.x = Math.round(st.x + dx); st.y = Math.round(st.y + dy); }
+    }
+    layer.x = Math.round(layer.x + dx);
+    layer.y = Math.round(layer.y + dy);
+  }
+
+  // ------------------------------------------------------------ animation
+  get animated() { return this.frames.length > 0; }
+
+  liveStates() {
+    return Object.fromEntries(this.layers.map((l) => [l.uid, l.state()]));
+  }
+
+  /** Store the layers' current visibility / position / opacity into the current frame. */
+  capture() {
+    if (!this.frames.length) return;
+    this.currentFrame = Math.max(0, Math.min(this.currentFrame, this.frames.length - 1));
+    const live = this.liveStates();
+    const cur = this.frames[this.currentFrame].states;
+    if (JSON.stringify(live) !== JSON.stringify(cur)) {
+      this.frames[this.currentFrame].states = live;
+      this.contentVersion++;
+      this.dirty = true;
+    }
+  }
+
+  applyFrame(i) {
+    const f = this.frames[i];
+    if (!f) return;
+    for (const l of this.layers) {
+      const st = f.states[l.uid];
+      if (st) l.setState(st);
+    }
+    this.version++;
+  }
+
+  goToFrame(i, capture = true) {
+    if (!this.frames.length) return;
+    if (capture) this.capture();
+    this.currentFrame = Math.max(0, Math.min(i, this.frames.length - 1));
+    this.applyFrame(this.currentFrame);
+  }
+
+  startAnimation(delay = 0.2) {
+    if (!this.frames.length) {
+      this.frames = [{ delay, states: this.liveStates() }];
+      this.currentFrame = 0;
+      this.touch();
+    }
+  }
+
+  addFrame() {
+    if (!this.frames.length) this.startAnimation();
+    this.capture();
+    const f = JSON.parse(JSON.stringify(this.frames[this.currentFrame]));
+    this.frames.splice(this.currentFrame + 1, 0, f);
+    this.currentFrame++;
+    this.applyFrame(this.currentFrame);
+    this.touch();
+  }
+
+  deleteFrames(indices) {
+    this.capture();
+    const drop = new Set(indices);
+    this.frames = this.frames.filter((_, i) => !drop.has(i));
+    if (!this.frames.length) this.currentFrame = 0;
+    else {
+      this.currentFrame = Math.max(0, Math.min(Math.min(...indices), this.frames.length - 1));
+      this.applyFrame(this.currentFrame);
+    }
+    this.touch();
+  }
+
+  moveFrame(i, delta) {
+    const j = i + delta;
+    if (i < 0 || j < 0 || i >= this.frames.length || j >= this.frames.length) return;
+    this.capture();
+    [this.frames[i], this.frames[j]] = [this.frames[j], this.frames[i]];
+    this.currentFrame = j;
+    this.applyFrame(j);
+    this.touch();
+  }
+
+  reverseFrames(indices) {
+    this.capture();
+    const idx = indices && indices.length > 1 ? [...indices].sort((a, b) => a - b) : this.frames.map((_, i) => i);
+    const sub = idx.map((i) => this.frames[i]).reverse();
+    idx.forEach((i, k) => { this.frames[i] = sub[k]; });
+    this.applyFrame(this.currentFrame);
+    this.touch();
+  }
+
+  setDelays(indices, delay) {
+    for (const i of indices) if (this.frames[i]) this.frames[i].delay = Math.max(0, +delay);
+    this.touch();
+  }
+
+  /** Insert `steps` in-between frames from frame a to frame b. */
+  tween(a, b, steps, position = true, opacity = true) {
+    this.capture();
+    const fa = this.frames[a], fb = this.frames[b];
+    const ids = new Set([...Object.keys(fa.states), ...Object.keys(fb.states)]);
+    const added = [];
+    for (let k = 1; k <= steps; k++) {
+      const t = k / (steps + 1);
+      const states = {};
+      for (const id of ids) {
+        const sa = fa.states[id] || fb.states[id];
+        const sb = fb.states[id] || sa;
+        const oa = sa.v ? sa.o : 0, ob = sb.v ? sb.o : 0;
+        const st = {
+          v: sa.v || sb.v,
+          x: position ? Math.round(sa.x + (sb.x - sa.x) * t) : sa.x,
+          y: position ? Math.round(sa.y + (sb.y - sa.y) * t) : sa.y,
+          o: opacity ? Math.round((oa + (ob - oa) * t) * 1e4) / 1e4 : (sa.v ? sa.o : sb.o),
+        };
+        if (!opacity && sa.v !== sb.v) st.v = t < 0.5 ? sa.v : sb.v;
+        states[id] = st;
+      }
+      added.push({ delay: fa.delay, states });
+    }
+    this.frames.splice(a + 1, 0, ...added);
+    this.currentFrame = a + 1;
+    this.applyFrame(this.currentFrame);
+    this.touch();
+    return added.length;
+  }
+
+  framesFromLayers(keepBottom = true, delay = 0.2) {
+    const layers = keepBottom && this.layers.length > 1 ? this.layers.slice(1) : this.layers;
+    this.frames = layers.map((l) => {
+      const states = {};
+      for (const o of this.layers) {
+        const st = o.state();
+        st.v = o === l || (keepBottom && o === this.layers[0]);
+        states[o.uid] = st;
+      }
+      return { delay, states };
+    });
+    this.currentFrame = 0;
+    this.applyFrame(0);
+    this.touch();
+  }
+
+  frameStates(i) {
+    return i === this.currentFrame ? this.liveStates() : this.frames[i].states;
+  }
+
+  renderFrame(i, scale = 1, target = null, background = null) {
+    if (!this.frames.length) return this.composite(null, scale, target, background);
+    return this.composite(this.frameStates(i), scale, target, background);
+  }
+
+  totalDuration() {
+    return this.frames.reduce((s, f) => s + Math.max(0, f.delay), 0);
+  }
+}

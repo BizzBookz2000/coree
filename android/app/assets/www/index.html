@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- CORE E EDITOR for Android. (c) 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#202023">
+<title>CORE E EDITOR</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <button class="tb" id="bMenu" aria-label="Menu"></button>
+    <div id="title"><span id="docName">Untitled</span><span id="docInfo"></span></div>
+    <button class="tb" id="bUndo" aria-label="Undo"></button>
+    <button class="tb" id="bRedo" aria-label="Redo"></button>
+    <button class="tb" id="bAnim" aria-label="Animation"></button>
+    <button class="tb" id="bLayers" aria-label="Layers"></button>
+    <button class="tb swatchbtn" id="bColors" aria-label="Colors"><span id="swP"></span><span id="swS"></span></button>
+    <button class="tb accent" id="bSave" aria-label="Save"></button>
+  </header>
+  <div id="optbar"></div>
+  <div id="work">
+    <main id="stage">
+      <canvas id="view"></canvas>
+      <div id="selbar" hidden></div>
+      <div id="hint"></div>
+      <div id="zoomchip"></div>
+    </main>
+    <aside id="side">
+      <section class="dock" id="dockColors"></section>
+      <section class="dock grow" id="dockLayers"></section>
+    </aside>
+  </div>
+  <section id="animbar" hidden></section>
+  <nav id="toolbar"></nav>
+</div>
+<div id="sheets"></div>
+<div id="toast"></div>
+<input type="file" id="fOpen" accept="image/*,video/*,application/octet-stream,application/zip" hidden>
+<input type="file" id="fCamera" accept="image/*" capture="environment" hidden>
+<input type="file" id="fLayer" accept="image/*" multiple hidden>
+<input type="file" id="fVideo" accept="video/*" hidden>
+<input type="file" id="fAny" hidden>
+<script type="module" src="js/commands.js"></script>
+</body>
+</html>
