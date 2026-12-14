@@ -1495,7 +1495,10 @@ class MainWindow(QMainWindow):
                                                 "start": float(c.get("start", 0)), "in": float(c.get("in", 0)),
                                                 "out": float(c.get("out", 0)), "gain": float(c.get("gain", 1)),
                                                 "fade_in": float(c.get("fade_in", 0)),
-                                                "fade_out": float(c.get("fade_out", 0)), "mute": bool(c.get("mute"))})
+                                                "fade_out": float(c.get("fade_out", 0)), "mute": bool(c.get("mute")),
+                                                "loop": bool(c.get("loop")),
+                                                "loop_from": None if c.get("loop_from") is None else float(c["loop_from"]),
+                                                "len": float(c["len"]) if c.get("len") else None})
         doc.path = path
         return doc
 
@@ -1702,8 +1705,12 @@ class MainWindow(QMainWindow):
         try:
             if o.get("sound") and animation.FORMAT_BY_KEY[o["key"]][3] == "video" and self.doc.animated \
                     and audio.has_audio(self.doc):
-                one_pass = animation.video_seconds(frames, o["fps"], 1)
-                wav = audio.mix_to_wav(self.doc, one_pass, repeat=max(1, o["repeat"]))
+                if o.get("loop_to_sound"):
+                    # loop forever: the frames keep repeating until the sound ends (at least one full pass)
+                    frames = animation.loop_frames_to(frames, max(self.doc.audio_end(), sum(d for _, d in frames)))
+                    o["repeat"] = 1
+                secs = animation.video_seconds(frames, o["fps"], max(1, o["repeat"]))
+                wav = audio.mix_to_wav(self.doc, secs + 0.1)
             animation.export_animation(frames, path, o["key"], loop=o["loop"], fps=o["fps"], repeat=o["repeat"],
                                        background=o["background"], quality=o["quality"], progress=progress,
                                        audio_wav=wav)
@@ -1816,7 +1823,9 @@ Drag frames along the strip to reorder them. With the strip selected: Space play
 Delete removes, Enter or double-click sets the delay.<br>
 <b>Sound</b>: Add Audio… (or drop a sound file) puts it on the audio strip under the frames. Drag clips to move them
 (they snap to frames), drag the ends to trim, S splits at the red playhead, Fade In / Fade Out (drag the white squares),
-Volume slider or arrow keys. The sound plays with the animation and goes into MP4 / MOV / MKV / WEBM / AVI exports.<br>
+Volume slider or arrow keys. 🔁 Loop repeats a clip until the end (drag its right end for a set length, drag the yellow
+marker to set the loop point). With the frames set to Loop forever they keep repeating for as long as the sound plays,
+and the export option keeps looping them until the sound ends. The sound goes into MP4 / MOV / MKV / WEBM / AVI exports.<br>
 <b>Keep it editable</b>: every export also saves a .pie project next to it (File menu option). Opening the exported file
 offers to open the project instead. File &gt; Open Recent lists both.
 Export as animated GIF / WEBP / PNG, or as MP4, MOV, M4V, MKV, AVI, WEBM movies. Open animated GIFs or videos to edit them.<br>

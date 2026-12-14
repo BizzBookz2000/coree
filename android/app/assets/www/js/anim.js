@@ -74,6 +74,23 @@ async function pickCodec(list, w, h, fps, bitrate) {
   return null;
 }
 
+/** Repeat the frames until they last `seconds` (loop forever + sound); the last one is shortened to end exactly there. */
+export function loopFramesTo(frames, seconds) {
+  const pass = frames.reduce((a, f) => a + Math.max(0, f.delay), 0);
+  if (!frames.length || pass <= 0) return frames;
+  const out = [];
+  let t = 0;
+  for (;;) {
+    for (const f of frames) {
+      const d = Math.max(0, f.delay);
+      if (d <= 0) continue;
+      if (t + d >= seconds - 1e-6) { out.push({ ...f, delay: seconds - t }); return out; }
+      out.push(f);
+      t += d;
+    }
+  }
+}
+
 /** Length of one pass of the exported video in seconds (whole video frames). */
 export function videoPassSeconds(frames, fps) {
   const total = frames.reduce((a, f) => a + (f.delay > 0 ? f.delay : 1 / fps), 0);
@@ -100,7 +117,7 @@ async function encodeVideo(frames, key, { fps, repeat, quality, background, doc,
   let snd = null, mixed = null;
   if (sound && doc && AU.hasAudio(doc)) {
     snd = await AU.pickAudioCodec(h264 ? 'mp4' : 'webm');
-    if (snd) mixed = await AU.mix(doc, videoPassSeconds(frames, fps), Math.max(1, repeat));
+    if (snd) mixed = await AU.mix(doc, videoPassSeconds(frames, fps) * Math.max(1, repeat) + 0.05);
   }
   let muxer, target;
   if (h264) {

@@ -449,10 +449,39 @@ export class Doc {
     return out;
   }
 
+  /** Frame showing at timeline time t; past one pass the frames repeat (loops). */
   frameAtTime(t) {
-    const s = this.frameStarts();
+    const s = this.frameStarts(), p = s[s.length - 1];
+    if (p > 0 && t >= p) {
+      if (this.loop > 0 && t >= p * this.loop) return Math.max(0, this.frames.length - 1);
+      t %= p;
+    }
     for (let i = 0; i < this.frames.length; i++) if (t < s[i + 1]) return i;
     return Math.max(0, this.frames.length - 1);
+  }
+
+  /** How long everything plays: loop forever = frames keep repeating until the sound ends; N times = N passes. */
+  timelineEnd() {
+    const p = this.animated ? this.totalDuration() : 0;
+    if (this.loop > 0) return p * this.loop;
+    return Math.max(p, this.audioEnd());
+  }
+
+  /** Length of a clip on the timeline: a looping clip repeats until the end (or for its own set length). */
+  clipLength(c, end = null) {
+    const base = c.out - c.in;
+    if (!c.loop) return base;
+    if (c.len) return Math.max(0.05, c.len);
+    if (end == null) end = this.timelineEnd();
+    return Math.max(base, end - c.start);
+  }
+
+  static clipSrcTime(c, ct) {
+    const base = c.out - c.in;
+    if (!c.loop || ct < base) return c.in + ct;
+    const lf = c.loop_from == null ? c.in : Math.min(Math.max(0, c.loop_from), c.out - 0.02);
+    const seg = Math.max(0.02, c.out - lf);
+    return lf + ((ct - base) % seg);
   }
 
   // ------------------------------------------------------------ audio strip (caller pushes undo first)
@@ -466,15 +495,29 @@ export class Doc {
 
   addAudioClip(sid, length, start = 0, srcIn = 0) {
     const c = { id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), src: sid, start: Math.max(0, start), in: Math.max(0, srcIn),
-      out: Math.max(0, srcIn) + Math.max(0.01, length), gain: 1, fade_in: 0, fade_out: 0, mute: false };
+      out: Math.max(0, srcIn) + Math.max(0.01, length), gain: 1, fade_in: 0, fade_out: 0, mute: false, loop: false, loop_from: null, len: null };
     this.audioClips.push(c);
     this.audioChanged();
     return c;
   }
 
   splitAudioClip(c, t) {
-    const len = c.out - c.in, cut = t - c.start;
+    const len = this.clipLength(c), cut = t - c.start;
     if (cut <= 0.02 || cut >= len - 0.02) return null;
+    if (c.loop) {  // the right part starts where the sound is then, and keeps looping from the same loop point
+      let sp = Doc.clipSrcTime(c, cut);
+      const lf = c.loop_from == null ? c.in : c.loop_from;
+      if (c.out - sp < 0.02) sp = lf;
+      const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: sp, loop_from: lf,
+        len: c.len ? len - cut : null, fade_in: 0, fade_out: Math.min(c.fade_out, len - cut) };
+      c.loop_from = lf;
+      c.len = cut;
+      c.fade_out = 0;
+      c.fade_in = Math.min(c.fade_in, cut);
+      this.audioClips.splice(this.audioClips.indexOf(c) + 1, 0, right);
+      this.audioChanged();
+      return right;
+    }
     const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: c.in + cut, fade_in: 0,
       fade_out: Math.min(c.fade_out, len - cut) };
     c.out = c.in + cut;
@@ -485,7 +528,8 @@ export class Doc {
     return right;
   }
 
-  audioEnd() { return this.audioClips.reduce((m, c) => Math.max(m, c.start + c.out - c.in), 0); }
+  /** End of the sound (clips that loop until the end count once). */
+  audioEnd() { return this.audioClips.reduce((m, c) => (c.mute ? m : Math.max(m, c.start + this.clipLength(c, 0))), 0); }
 
   usedAudioSources() {
     const used = new Set(this.audioClips.map((c) => c.src));

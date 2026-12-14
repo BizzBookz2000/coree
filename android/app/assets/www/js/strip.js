@@ -2,6 +2,7 @@
 // keyboard control, layer dragging and the "My projects" library.
 // (c) 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.
 import { App, store, DELAYS } from './app.js';
+import { Doc } from './doc.js';
 import * as AU from './audio.js';
 import * as F from './files.js';
 import { h, toast, hint, openSheet, ask, menuItem, icon, confirmSheet } from './ui.js';
@@ -38,10 +39,11 @@ class AudioStripView {
   xOf(t) { return t * this.pps - this.offset + 4; }
   tOf(x) { return Math.max(0, (x + this.offset - 4) / this.pps); }
   width() { return this.canvas.clientWidth || 300; }
-  contentWidth() { return (Math.max(this.doc.animated ? this.doc.totalDuration() : 0, this.doc.audioEnd()) + 2) * this.pps + 8; }
+  contentWidth() { return (Math.max(this.doc.animated ? this.doc.timelineEnd() : 0, this.doc.audioEnd()) + 2) * this.pps + 8; }
   maxOffset() { return Math.max(0, this.contentWidth() - this.width()); }
   clip(id = this.selected) { return this.doc.audioClips.find((c) => c.id === id) || null; }
-  rect(c) { return [this.xOf(c.start), this.xOf(c.start + c.out - c.in), this.RULER + 3, this.canvas.clientHeight - 3]; }
+  rect(c) { return [this.xOf(c.start), this.xOf(c.start + this.doc.clipLength(c)), this.RULER + 3, this.canvas.clientHeight - 3]; }
+  loopX(c) { return this.xOf(c.start + Math.max(0, (c.loop_from == null ? c.in : c.loop_from) - c.in)); }
   clipAt(x, y) {
     if (y < this.RULER) return null;
     for (let i = this.doc.audioClips.length - 1; i >= 0; i--) {
@@ -53,7 +55,7 @@ class AudioStripView {
   }
 
   fit() {
-    const total = Math.max(this.doc.animated ? this.doc.totalDuration() : 0, this.doc.audioEnd(), 1);
+    const total = Math.max(this.doc.animated ? this.doc.timelineEnd() : 0, this.doc.audioEnd(), 1);
     this.pps = clamp((this.width() - 30) / total, 8, 400);
     this.offset = 0;
     this.draw();
@@ -75,8 +77,11 @@ class AudioStripView {
   snap(t, exclude, free) {
     if (free) return t;
     const c = [0, this.app.playhead];
-    if (this.doc.animated) c.push(...this.doc.frameStarts());
-    for (const k of this.doc.audioClips) if (k.id !== exclude) c.push(k.start, k.start + k.out - k.in);
+    if (this.doc.animated) {
+      const st = this.doc.frameStarts(), pas = st[st.length - 1], end = Math.max(this.doc.timelineEnd(), pas) + 30;
+      for (let k = 0; pas > 0 && k * pas <= end && k < 400; k++) for (const s0 of st) c.push(k * pas + s0);
+    }
+    for (const k of this.doc.audioClips) if (k.id !== exclude) c.push(k.start, k.start + this.doc.clipLength(k));
     let best = t, bd = 1e9;
     for (const s of c) { const d = Math.abs(s - t); if (d < bd) { bd = d; best = s; } }
     return bd * this.pps <= 10 ? best : t;
@@ -92,13 +97,20 @@ class AudioStripView {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.fillStyle = '#26262a'; g.fillRect(0, 0, W, H);
     g.fillStyle = '#34343a'; g.fillRect(0, 0, W, this.RULER);
-    const total = d.animated ? d.totalDuration() : 0;
+    const total = d.animated ? d.timelineEnd() : 0;
     if (d.animated) {
-      const st = d.frameStarts(), cf = d.currentFrame;
+      // frame ticks for every loop of the frames; the frame showing is shaded
+      const st = d.frameStarts(), cf = d.currentFrame, pas = st[st.length - 1];
+      let k0 = pas > 0 ? Math.floor(this.app.playhead / pas) : 0;
+      if (pas > 0 && k0 * pas + st[cf] > this.app.playhead + 1e-6) k0 = Math.max(0, k0 - 1);
       g.fillStyle = '#465f8c';
-      g.fillRect(this.xOf(st[cf]), 0, Math.max(2, (st[cf + 1] - st[cf]) * this.pps), this.RULER);
-      g.fillStyle = '#7f90b0';
-      for (let i = 0; i < st.length - 1; i++) { const x = this.xOf(st[i]); if (x >= 0 && x <= W) g.fillRect(x, this.RULER - 6, 1, 6); }
+      g.fillRect(this.xOf(k0 * pas + st[cf]), 0, Math.max(2, (st[cf + 1] - st[cf]) * this.pps), this.RULER);
+      for (let k = 0; pas > 0 && k * pas < Math.max(total, pas) && this.xOf(k * pas) < W && k < 2000; k++) {
+        if (this.xOf((k + 1) * pas) < 0) continue;
+        g.fillStyle = k ? '#5f6982' : '#7f90b0';
+        for (let i = 0; i < st.length - 1; i++) { const x = this.xOf(k * pas + st[i]); if (x >= 0 && x <= W) g.fillRect(x, this.RULER - (i ? 6 : 12), 1, i ? 6 : 12); }
+        if (k) { g.strokeStyle = 'rgba(150,160,190,0.45)'; g.setLineDash([2, 3]); g.beginPath(); const xk = this.xOf(k * pas) + 0.5; g.moveTo(xk, this.RULER); g.lineTo(xk, H); g.stroke(); g.setLineDash([]); }
+      }
       const xe = this.xOf(total);
       if (xe < W) {
         g.fillStyle = 'rgba(0,0,0,0.3)'; g.fillRect(Math.max(0, xe), this.RULER, W, H);
@@ -123,13 +135,14 @@ class AudioStripView {
       g.fillStyle = cl.mute ? '#5a5a60' : (sel ? '#28968c' : '#1f7068');
       g.beginPath(); g.roundRect(x0, y0, Math.max(3, x1 - x0), y1 - y0, 5); g.fill();
       const pk = AU.peaksFor(cl.src);
-      const len = cl.out - cl.in, mid = (y0 + y1) / 2, half = (y1 - y0) / 2 - 3;
+      const len = d.clipLength(cl), mid = (y0 + y1) / 2, half = (y1 - y0) / 2 - 3;
       if (pk) {
         const norm = 1 / Math.max(0.125, pk.max || 1);
         g.fillStyle = cl.mute ? '#999' : '#c8f0e6';
         for (let x = Math.max(Math.floor(x0), 0); x < Math.min(x1, W); x++) {
           const ct = (x - x0) / this.pps;
-          const i0 = Math.floor((cl.in + ct) * AU.PEAK_RATE), i1 = Math.max(i0 + 1, Math.floor((cl.in + ct + 1 / this.pps) * AU.PEAK_RATE));
+          const stt = Doc.clipSrcTime(cl, ct);
+          const i0 = Math.floor(stt * AU.PEAK_RATE), i1 = Math.max(i0 + 1, Math.floor((stt + 1 / this.pps) * AU.PEAK_RATE));
           if (i0 >= pk.length) break;
           let v = 0;
           for (let i = i0; i < i1 && i < pk.length; i++) if (pk[i] > v) v = pk[i];
@@ -149,11 +162,26 @@ class AudioStripView {
         g.fillRect(fi - 5, y0, 10, 10); g.fillRect(fo - 5, y0, 10, 10);
         g.strokeStyle = '#ffcc33'; g.lineWidth = 2; g.beginPath(); g.roundRect(x0, y0, Math.max(3, x1 - x0), y1 - y0, 5); g.stroke(); g.lineWidth = 1;
       }
+      if (cl.loop) {  // dotted line where each repeat starts; the yellow loop point when selected
+        const lf = cl.loop_from == null ? cl.in : cl.loop_from, seg = Math.max(0.02, cl.out - lf);
+        g.strokeStyle = 'rgba(255,204,51,0.7)'; g.setLineDash([2, 3]); g.fillStyle = '#ffcc33'; g.font = '11px sans-serif';
+        for (let tt = cl.out - cl.in, n = 0; tt < len - 1e-3 && n < 500; tt += seg, n++) {
+          const xr = this.xOf(cl.start + tt) + 0.5;
+          if (xr > W) break;
+          if (xr >= 0) { g.beginPath(); g.moveTo(xr, y0); g.lineTo(xr, y1); g.stroke(); g.fillText('↻', xr + 2, y0 + 11); }
+        }
+        g.setLineDash([]);
+        if (sel) {
+          const lx = this.loopX(cl);
+          g.fillRect(lx - 1, y0 + 2, 2, y1 - y0 - 4);
+          g.beginPath(); g.moveTo(lx - 8, y1); g.lineTo(lx + 8, y1); g.lineTo(lx, y1 - 11); g.fill();
+        }
+      }
       const src = d.audioSources[cl.src];
       const vol = Math.round((cl.gain ?? 1) * 100);
       g.save(); g.beginPath(); g.rect(x0, y0, Math.max(0, x1 - x0 - 4), y1 - y0); g.clip();
       g.fillStyle = '#fff'; g.font = '11px sans-serif';
-      g.fillText(`${cl.mute ? '🔇 ' : ''}${src ? src.name : '?'}${vol !== 100 ? `  ${vol}%` : ''}`, x0 + 6, y1 - 5);
+      g.fillText(`${cl.mute ? '🔇 ' : ''}${cl.loop ? '🔁 ' : ''}${src ? src.name : '?'}${vol !== 100 ? `  ${vol}%` : ''}`, x0 + 6, y1 - 5);
       g.restore();
     }
     const px = this.xOf(this.app.playhead);
@@ -171,13 +199,14 @@ class AudioStripView {
     const wasSel = this.selected === c.id;
     this.selected = c.id;
     this.app.audioSelChanged();
-    const [x0, x1, y0] = this.rect(c);
-    const len = c.out - c.in;
+    const [x0, x1, y0, y1] = this.rect(c);
+    const len = this.doc.clipLength(c);
     const fi = this.xOf(c.start + c.fade_in), fo = this.xOf(c.start + len - c.fade_out);
     const touch = e.pointerType !== 'mouse';
     const edge = touch ? 14 : 7;
     let mode = 'move';
-    if (wasSel && y <= y0 + 16 && Math.abs(x - fi) <= 10) mode = 'fade_in';
+    if (wasSel && c.loop && y >= y1 - 16 && Math.abs(x - this.loopX(c)) <= 12) mode = 'loop_pt';
+    else if (wasSel && y <= y0 + 16 && Math.abs(x - fi) <= 10) mode = 'fade_in';
     else if (wasSel && y <= y0 + 16 && Math.abs(x - fo) <= 10) mode = 'fade_out';
     else if (Math.abs(x - x0) <= edge && x - x0 < (x1 - x0) / 3) mode = 'trim_l';
     else if (Math.abs(x - x1) <= edge && x1 - x < (x1 - x0) / 3) mode = 'trim_r';
@@ -216,7 +245,7 @@ class AudioStripView {
       Object.assign(c, cur);
       d.undo = true;
     }
-    const dt = (x - d.x) / this.pps, free = e.altKey, len = o.out - o.in;
+    const dt = (x - d.x) / this.pps, free = e.altKey, len = this.doc.clipLength(o);
     const b = AU.bufferFor(c.src);
     const srcLen = b ? b.duration : o.out;
     if (d.mode === 'move') {
@@ -227,10 +256,19 @@ class AudioStripView {
     } else if (d.mode === 'trim_l') {
       const ns = this.snap(Math.max(0, o.start + dt), c.id, free);
       const ni = clamp(o.in + (ns - o.start), 0, o.out - 0.05);
-      c.in = ni; c.start = Math.max(0, o.start + (ni - o.in)); c.fade_in = Math.min(c.fade_in, c.out - c.in);
+      c.in = ni; c.start = Math.max(0, o.start + (ni - o.in));
+      if (c.loop) { if (o.len) c.len = Math.max(0.05, o.len - (ni - o.in)); if (c.loop_from != null && c.loop_from < ni) c.loop_from = ni; }
+      c.fade_in = Math.min(c.fade_in, this.doc.clipLength(c));
     } else if (d.mode === 'trim_r') {
       const ne = this.snap(o.start + len + dt, c.id, free);
-      c.out = clamp(o.in + ne - o.start, o.in + 0.05, srcLen); c.fade_out = Math.min(c.fade_out, c.out - c.in);
+      if (c.loop) c.len = Math.max(0.05, ne - o.start);  // a looping clip stretches as long as you like
+      else c.out = clamp(o.in + ne - o.start, o.in + 0.05, srcLen);
+      c.fade_out = Math.min(c.fade_out, this.doc.clipLength(c));
+    } else if (d.mode === 'loop_pt') {
+      const lf0 = o.loop_from == null ? o.in : o.loop_from;
+      const tn = this.snap(o.start + (lf0 - o.in) + dt, c.id, free);
+      c.loop_from = +clamp(o.in + tn - o.start, o.in, o.out - 0.05).toFixed(4);
+      hint(`Loop point: repeats start ${timeText(c.loop_from)} into the sound`, 1500);
     } else if (d.mode === 'fade_in') c.fade_in = +clamp(o.fade_in + dt, 0, len - c.fade_out).toFixed(3);
     else if (d.mode === 'fade_out') c.fade_out = +clamp(o.fade_out - dt, 0, len - c.fade_in).toFixed(3);
     this.doc.audioChanged();
@@ -252,91 +290,97 @@ class AudioStripView {
 Object.assign(App.prototype, {
   // ---------------------------------------------------------------- film strip: drag frames to reorder
   attachFrameDrag(el, i, host) {
-    let sx = 0, sy = 0, pid = null, drag = null, timer = 0;
+    // Touch: swipe sideways scrolls the strip; move up/down first, OR hold for a moment then move, and the frame
+    // lifts and follows your finger - drop it and it snaps into place. Hold and let go without moving = select.
+    // Mouse: press and drag.
+    let sx = 0, sy = 0, pid = null, drag = null, timer = 0, armed = false, scrolling = false, sl0 = 0, lastX = 0;
     const cleanup = () => {
-      if (drag) { drag.ghost.remove(); drag.mark.remove(); cancelAnimationFrame(drag.raf); el.classList.remove('dragging'); }
-      drag = null; pid = null; clearTimeout(timer);
+      if (drag) { drag.ghost.remove(); drag.mark.remove(); cancelAnimationFrame(drag.raf); }
+      el.classList.remove('dragging', 'armed');
+      drag = null; pid = null; armed = false; scrolling = false; clearTimeout(timer);
     };
     const slotAt = (x) => {
       let slot = 0;
-      [...host.querySelectorAll('.frame')].forEach((f, k) => { const r = f.getBoundingClientRect(); if (x > r.left + r.width / 2) slot = k + 1; });
+      [...host.querySelectorAll('.frame:not(.ghost)')].forEach((f, k) => { const r = f.getBoundingClientRect(); if (x > r.left + r.width / 2) slot = k + 1; });
       return slot;
     };
     const place = (x, y) => {
       drag.ghost.style.left = `${x - drag.ghost.offsetWidth / 2}px`;
-      drag.ghost.style.top = `${y - drag.ghost.offsetHeight / 2}px`;
-      const frames = host.querySelectorAll('.frame');
+      drag.ghost.style.top = `${y - drag.ghost.offsetHeight / 2 - 24}px`;
+      const frames = host.querySelectorAll('.frame:not(.ghost)');
       drag.slot = slotAt(x);
       const hr = host.getBoundingClientRect();
-      let mx;
-      if (drag.slot < frames.length) mx = frames[drag.slot].getBoundingClientRect().left - 4;
-      else mx = frames[frames.length - 1].getBoundingClientRect().right + 2;
-      drag.mark.style.left = `${clamp(mx, hr.left, hr.right - 3)}px`;
-      drag.mark.style.top = `${hr.top}px`;
-      drag.mark.style.height = `${hr.height}px`;
-      drag.x = x;
+      const mx = drag.slot < frames.length ? frames[drag.slot].getBoundingClientRect().left - 4 : frames[frames.length - 1].getBoundingClientRect().right + 2;
+      Object.assign(drag.mark.style, { left: `${clamp(mx, hr.left, hr.right - 3)}px`, top: `${hr.top}px`, height: `${hr.height}px` });
+      drag.x = x; drag.y = y;
+    };
+    const startDrag = (x, y) => {
+      clearTimeout(timer);
+      this.stopPlay();
+      const rows = this.selFrames.has(i) && this.selFrames.size > 1 ? [...this.selFrames].sort((a, b) => a - b) : [i];
+      const ghost = el.cloneNode(true);
+      ghost.className = 'frame ghost';
+      const src = el.querySelector('canvas'), dst = ghost.querySelector('canvas');
+      if (src && dst) dst.getContext('2d').drawImage(src, 0, 0);
+      if (rows.length > 1) ghost.append(h('b', { class: 'count' }, String(rows.length)));
+      const mark = h('div', { class: 'dropmark' });
+      document.body.append(ghost, mark);
+      el.classList.add('dragging');
+      el.classList.remove('armed');
+      drag = { rows, ghost, mark, slot: i, x, y };
+      if (navigator.vibrate) navigator.vibrate(12);
+      const tick = () => {  // scroll the strip while the finger is near its ends
+        if (!drag) return;
+        const r = host.getBoundingClientRect();
+        if (drag.x < r.left + 44) host.scrollLeft -= 10;
+        else if (drag.x > r.right - 44) host.scrollLeft += 10;
+        place(drag.x, drag.y);
+        drag.raf = requestAnimationFrame(tick);
+      };
+      place(x, y);
+      drag.raf = requestAnimationFrame(tick);
     };
     el.addEventListener('pointerdown', (e) => {
       if (e.button > 0) return;
       this.stripFocus = 'frames';
-      sx = e.clientX; sy = e.clientY; pid = e.pointerId;
-      timer = setTimeout(() => {
-        if (drag) return;
-        this.selFrames.has(i) ? this.selFrames.delete(i) : this.selFrames.add(i);
-        this.selFrames.add(this.doc.currentFrame);
-        el._long = true;
-        this.renderFrames();
-        if (navigator.vibrate) navigator.vibrate(15);
-      }, 500);
+      sx = e.clientX; sy = e.clientY; lastX = e.clientX; pid = e.pointerId; armed = false; scrolling = false; sl0 = host.scrollLeft;
+      try { el.setPointerCapture(pid); } catch (err) { /* ok */ }
+      if (e.pointerType !== 'mouse') {
+        timer = setTimeout(() => { armed = true; el.classList.add('armed'); if (navigator.vibrate) navigator.vibrate(15); }, 380);
+      }
     });
     el.addEventListener('pointermove', (e) => {
       if (pid !== e.pointerId) return;
       const dx = e.clientX - sx, dy = e.clientY - sy;
-      if (!drag) {
-        const mouse = e.pointerType === 'mouse';
-        if ((mouse && Math.hypot(dx, dy) > 6) || (!mouse && Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx))) {
-          clearTimeout(timer);
-          this.stopPlay();
-          try { el.setPointerCapture(pid); } catch (err) { /* ok */ }
-          const rows = this.selFrames.has(i) && this.selFrames.size > 1 ? [...this.selFrames].sort((a, b) => a - b) : [i];
-          const ghost = el.cloneNode(true);
-          ghost.className = 'frame ghost';
-          const src = el.querySelector('canvas'), dst = ghost.querySelector('canvas');
-          if (src && dst) dst.getContext('2d').drawImage(src, 0, 0);
-          if (rows.length > 1) ghost.append(h('b', { class: 'count' }, String(rows.length)));
-          const mark = h('div', { class: 'dropmark' });
-          document.body.append(ghost, mark);
-          el.classList.add('dragging');
-          drag = { rows, ghost, mark, slot: i, x: e.clientX };
-          const tick = () => {  // scroll the strip when the finger is near its ends
-            if (!drag) return;
-            const r = host.getBoundingClientRect();
-            if (drag.x < r.left + 40) host.scrollLeft -= 10;
-            else if (drag.x > r.right - 40) host.scrollLeft += 10;
-            place(drag.x, parseFloat(drag.ghost.style.top) + drag.ghost.offsetHeight / 2);
-            drag.raf = requestAnimationFrame(tick);
-          };
-          place(e.clientX, e.clientY);
-          drag.raf = requestAnimationFrame(tick);
-        } else if (Math.abs(dx) > 10 || Math.abs(dy) > 10) { clearTimeout(timer); }
-        return;
-      }
-      e.preventDefault();
-      place(e.clientX, e.clientY);
+      if (drag) { e.preventDefault(); place(e.clientX, e.clientY); return; }
+      if (scrolling) { host.scrollLeft = sl0 - dx; lastX = e.clientX; return; }
+      const mouse = e.pointerType === 'mouse';
+      if (mouse) { if (Math.hypot(dx, dy) > 6) startDrag(e.clientX, e.clientY); return; }
+      if (armed && Math.hypot(dx, dy) > 6) { startDrag(e.clientX, e.clientY); return; }
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { startDrag(e.clientX, e.clientY); return; }
+      if (Math.abs(dx) > 10) { clearTimeout(timer); scrolling = true; el._long = true; host.scrollLeft = sl0 - dx; }
     });
-    el.addEventListener('pointerup', () => {
+    el.addEventListener('pointerup', (e) => {
       clearTimeout(timer);
       if (drag) {
-        const { rows, slot } = drag;
-        el._long = true;  // don't treat the drop as a tap
+        const { rows } = drag;
+        const slot = slotAt(e.clientX);
+        el._long = true;  // the drop isn't a tap
         cleanup();
         this.moveFrames(rows, slot);
         return;
       }
-      pid = null;
+      if (armed && !scrolling) {  // held without moving: add to / remove from the selection
+        this.selFrames.has(i) ? this.selFrames.delete(i) : this.selFrames.add(i);
+        this.selFrames.add(this.doc.currentFrame);
+        el._long = true;
+        cleanup();
+        this.renderFrames();
+        return;
+      }
+      cleanup();
     });
     el.addEventListener('pointercancel', cleanup);
-    el.addEventListener('pointerleave', () => { if (!drag) clearTimeout(timer); });
   },
 
   moveFrames(rows, slot) {
@@ -369,6 +413,7 @@ Object.assign(App.prototype, {
     this.volLabel = h('span', { class: 'animinfo' }, '100%');
     this.audioInfo = h('span', { class: 'animinfo' });
     this.muteBtn = tb('volume-x', 'Mute / unmute the clip', () => this.audioMute());
+    this.loopBtn = tb('repeat', 'Loop the clip: it repeats until the end. Drag its right end to set how long, drag the yellow marker to set the loop point. Tap again for loop off.', () => this.audioLoop());
     const box = h('div', { class: 'audiobox' },
       h('div', { class: 'animrow' },
         chip('music', 'Add sound', 'Add a sound file at the playhead (MP3, WAV, M4A…)', () => this.addAudioPick()),
@@ -378,7 +423,7 @@ Object.assign(App.prototype, {
         tb('volume-1', 'Lower the volume', () => this.audioNudge(-0.1)),
         this.volRange,
         tb('volume-2', 'Raise the volume', () => this.audioNudge(0.1)),
-        this.volLabel, this.muteBtn,
+        this.volLabel, this.muteBtn, this.loopBtn,
         tb('trash-2', 'Delete the clip', () => this.audioDelete()),
         tb('ellipsis-vertical', 'More sound options', () => this.audioClipMenu()),
         this.audioInfo,
@@ -408,15 +453,16 @@ Object.assign(App.prototype, {
     this.volRange.value = Math.round(((c && c.gain) ?? 1) * 100);
     this.volLabel.textContent = `${this.volRange.value}%`;
     this.muteBtn.classList.toggle('on', !!(c && c.mute));
+    this.loopBtn.classList.toggle('on', !!(c && c.loop));
     const n = this.doc.audioClips.length;
-    this.audioInfo.textContent = c ? `${timeText(c.start)} – ${timeText(c.start + c.out - c.in)}` : (n ? `${n} clip${n === 1 ? '' : 's'}` : '');
+    this.audioInfo.textContent = c ? `${timeText(c.start)} – ${timeText(c.start + this.doc.clipLength(c))}` : (n ? `${n} clip${n === 1 ? '' : 's'}` : '');
     if (redraw) this.astrip.draw();
   },
 
   targetClip() {
     let c = this.astrip && this.astrip.clip();
     if (!c) {
-      const under = this.doc.audioClips.filter((k) => k.start <= this.playhead && this.playhead < k.start + k.out - k.in);
+      const under = this.doc.audioClips.filter((k) => k.start <= this.playhead && this.playhead < k.start + this.doc.clipLength(k));
       c = under.length ? under[under.length - 1] : (this.doc.audioClips.length === 1 ? this.doc.audioClips[0] : null);
       if (c && this.astrip) this.astrip.selected = c.id;
     }
@@ -458,12 +504,17 @@ Object.assign(App.prototype, {
         bytes = AU.wavBytes(buf);  // keep just the sound of a video
         ext = '.wav';
       }
-      if (!added) { d.pushUndo(); if (!d.animated) d.startAnimation(); }
+      if (!added) {
+        d.pushUndo();
+        if (!d.animated) d.startAnimation();
+        this.toggleAnimBar(true);  // builds the audio strip if it isn't there yet
+        if (!this.astrip) this.renderAnimControls();
+      }
       const sid = d.addAudioSource(f.name.replace(/\.[^.]+$/, '') + ext, ext, bytes);
       await AU.decodeSource(d, sid);
       const c = d.addAudioClip(sid, buf.duration, start);
       start += buf.duration;
-      this.astrip.selected = c.id;
+      if (this.astrip) this.astrip.selected = c.id;
       added++;
     }
     if (!added) return;
@@ -481,7 +532,7 @@ Object.assign(App.prototype, {
   audioSplit() {
     const d = this.doc, t = this.playhead;
     const sel = this.astrip.clip();
-    const inside = (c) => c.start < t && t < c.start + c.out - c.in;
+    const inside = (c) => c.start < t && t < c.start + d.clipLength(c);
     const targets = sel && inside(sel) ? [sel] : d.audioClips.filter(inside);
     if (!targets.length) { toast('Move the red playhead over a clip (tap the ruler), then split'); return; }
     this.stopPlay();
@@ -497,7 +548,7 @@ Object.assign(App.prototype, {
     if (!c) return;
     this.stopPlay();
     this.doc.pushUndo();
-    const len = c.out - c.in, key = which === 'in' ? 'fade_in' : 'fade_out', other = which === 'in' ? 'fade_out' : 'fade_in';
+    const len = this.doc.clipLength(c), key = which === 'in' ? 'fade_in' : 'fade_out', other = which === 'in' ? 'fade_out' : 'fade_in';
     if (c[key] > 0) { c[key] = 0; this.audioEdited(`Fade ${which} removed`); return; }
     c[key] = +Math.max(0.05, Math.min(1, len / 3, len - c[other])).toFixed(3);
     this.audioEdited(`Fade ${which}: ${c[key].toFixed(1)} s - drag the white square to change it`);
@@ -539,11 +590,47 @@ Object.assign(App.prototype, {
     this.audioEdited('Clip deleted (Undo brings it back)');
   },
 
+  audioLoop() {
+    const c = this.targetClip();
+    if (!c) return;
+    this.stopPlay();
+    this.doc.pushUndo();
+    if (c.loop) {
+      c.loop = false; c.len = null;
+      c.fade_in = Math.min(c.fade_in, c.out - c.in); c.fade_out = Math.min(c.fade_out, c.out - c.in);
+      this.audioEdited('Loop off: the clip plays once');
+    } else {
+      c.loop = true; c.len = null;
+      if (c.loop_from == null) c.loop_from = c.in;
+      this.audioEdited('Looping until the end. Drag the right end to set how long, the yellow marker to set the loop point.');
+    }
+  },
+
+  audioLoopPointHere() {
+    const c = this.targetClip();
+    if (!c) return;
+    const ct = this.playhead - c.start;
+    if (!(ct >= 0 && ct < c.out - c.in)) { toast("Put the red playhead inside the clip's first play-through, then try again"); return; }
+    this.doc.pushUndo();
+    c.loop = true;
+    c.loop_from = +(c.in + ct).toFixed(4);
+    this.audioEdited(`Loop point set: repeats start ${timeText(c.loop_from)} into the sound`);
+  },
+
+  audioLoopToEnd() {
+    const c = this.targetClip();
+    if (!c) return;
+    this.doc.pushUndo();
+    c.loop = true; c.len = null;
+    if (c.loop_from == null) c.loop_from = c.in;
+    this.audioEdited('Looping until the end');
+  },
+
   audioDuplicate() {
     const c = this.targetClip();
     if (!c) return;
     this.doc.pushUndo();
-    const n = { ...c, id: uid(), start: c.start + c.out - c.in };
+    const n = { ...c, id: uid(), start: c.start + this.doc.clipLength(c) };
     this.doc.audioClips.push(n);
     this.astrip.selected = n.id;
     this.audioEdited('Clip duplicated');
@@ -566,6 +653,9 @@ Object.assign(App.prototype, {
       c ? menuItem(c.fade_out > 0 ? 'Remove fade out' : 'Fade out', 'trending-down', () => { s.close(); this.audioFade('out'); }) : null,
       c ? menuItem('Volume…', 'volume-2', () => { s.close(); this.audioVolume(); }) : null,
       c ? menuItem(c.mute ? 'Unmute' : 'Mute', 'volume-x', () => { s.close(); this.audioMute(); }) : null,
+      c ? menuItem(c.loop ? 'Loop off' : 'Loop', 'repeat', () => { s.close(); this.audioLoop(); }) : null,
+      c ? menuItem('Set loop point at playhead', 'repeat', () => { s.close(); this.audioLoopPointHere(); }) : null,
+      c && c.loop && c.len ? menuItem('Loop until the end', 'repeat', () => { s.close(); this.audioLoopToEnd(); }) : null,
       c ? menuItem('Start at playhead', 'skip-back', () => { s.close(); this.audioToPlayhead(); }) : null,
       c ? menuItem('Duplicate clip', 'copy', () => { s.close(); this.audioDuplicate(); }) : null,
       c ? menuItem('Delete clip', 'trash-2', () => { s.close(); this.audioDelete(); }) : null,
@@ -579,9 +669,9 @@ Object.assign(App.prototype, {
   seek(t) {
     const d = this.doc;
     if (!d.animated) return;
-    t = Math.max(0, t);
+    t = Math.min(Math.max(0, t), Math.max(0, d.timelineEnd() - 0.001));
     if (this.playing) {
-      this.playT0 = Math.min(t, Math.max(0, d.totalDuration() - 0.001));
+      this.playT0 = t;
       this.playClock = performance.now();
       AU.startPreview(this.playT0);
       return;
@@ -594,21 +684,29 @@ Object.assign(App.prototype, {
   syncPlayhead() {
     const d = this.doc;
     if (!d.animated || this.playing) return;
-    const st = d.frameStarts(), cf = d.currentFrame;
-    if (!(st[cf] <= this.playhead && this.playhead < st[cf + 1])) this.playhead = st[cf];
+    if (this.playhead > d.timelineEnd() + 1e-6 || d.frameAtTime(this.playhead) !== d.currentFrame) this.playhead = this.frameTime(d.currentFrame);
+  },
+
+  /** Start of frame i in the loop of the frames the playhead is in (so stepping doesn't jump back to 0). */
+  frameTime(i) {
+    const d = this.doc, st = d.frameStarts(), pas = st[st.length - 1];
+    const k = pas > 0 ? Math.floor(this.playhead / pas) : 0;
+    const t = k * pas + st[i];
+    return t < d.timelineEnd() - 1e-6 ? t : st[i];
   },
 
   togglePlay() { this.playing ? this.stopPlay() : this.play(); },
 
   async play() {
     const d = this.doc;
-    const total = d.animated ? d.totalDuration() : 0;
+    const total = d.animated ? d.timelineEnd() : 0;
     if (!d.animated || (d.frames.length < 2 && !AU.hasAudio(d)) || total <= 0) { toast('Add at least 2 frames (with a delay) to play'); return; }
     d.capture();
     const st = d.frameStarts();
     this.syncPlayhead();
-    let t = st[d.currentFrame] <= this.playhead && this.playhead < st[d.currentFrame + 1] ? this.playhead : st[d.currentFrame];
-    if (d.currentFrame === d.frames.length - 1 && d.frames.length > 1) t = 0;
+    let t = this.playhead;
+    const last = Math.max(d.frames[d.frames.length - 1].delay, 1e-3);
+    if (d.currentFrame === d.frames.length - 1 && t >= total - last - 1e-6) t = 0;  // on the very last frame: start over
     this.playing = true;  // set before the await so a second tap doesn't start twice
     try {
       if (AU.hasAudio(d)) { hint('Getting the sound ready…', 15000); await AU.preparePreview(d); hint('', 1); }
@@ -623,21 +721,19 @@ Object.assign(App.prototype, {
     AU.startPreview(t);
     const tick = () => {
       if (!this.playing) return;
-      const stt = this.playStarts, tot = stt[stt.length - 1];
+      const tot = d.timelineEnd();
       let now = this.playT0 + (performance.now() - this.playClock) / 1000;
       const at = AU.previewTime();
       if (at != null && at < tot && Math.abs(at - now) > 0.08) { this.playT0 += at - now; now = at; }
-      if (now >= tot) {
-        if (this.playsLeft === 1) { this.stopPlay(); return; }
-        if (this.playsLeft > 1) this.playsLeft--;
+      if (now >= tot) {  // loop forever: from the top again (frames and sound); N times: done
+        if (d.loop !== 0) { this.stopPlay(); return; }
         now = tot > 0 ? (now - tot) % tot : 0;
         this.playT0 = now;
         this.playClock = performance.now();
         AU.startPreview(now);
       }
       this.playhead = now;
-      let i = 0;
-      while (i < d.frames.length - 1 && now >= stt[i + 1]) i++;
+      const i = d.frameAtTime(now);
       if (i !== d.currentFrame) {
         d.goToFrame(i, false);
         this.view.requestRender();
@@ -681,6 +777,7 @@ Object.assign(App.prototype, {
       const lk = k.toLowerCase();
       if (lk === 's' && !mod) { this.audioSplit(); return true; }
       if (lk === 'm' && !mod) { this.audioMute(); return true; }
+      if (lk === 'l' && !mod) { this.audioLoop(); return true; }
       if (k === 'ArrowUp') { e.preventDefault(); this.audioNudge(0.1); return true; }
       if (k === 'ArrowDown') { e.preventDefault(); this.audioNudge(-0.1); return true; }
       if (k === 'ArrowLeft' || k === 'ArrowRight') { e.preventDefault(); this.goFrame(d.currentFrame + (k === 'ArrowLeft' ? -1 : 1)); return true; }

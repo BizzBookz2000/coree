@@ -17,7 +17,7 @@ import {
 } from './util.js';
 
 export const APP_NAME = 'CORE E EDITOR';
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.1.1';
 export const COPYRIGHT = '© 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.';
 
 // key, label, icon, hint
@@ -527,7 +527,7 @@ class App {
     for (const [v, t] of LOOPS) this.loopSel.append(h('option', { value: v, selected: lk && lk[0] === v }, t));
     this.loopSel.append(h('option', { value: 'other', selected: !lk }, !lk ? `Play ${d.loop}× (other…)` : 'Other…'));
     const tt = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
-    this.animInfo.textContent = d.animated ? `${d.currentFrame + 1} / ${d.frames.length} · ${tt(this.playhead)} / ${tt(d.totalDuration())}` : '';
+    this.animInfo.textContent = d.animated ? `${d.currentFrame + 1} / ${d.frames.length} · ${tt(this.playhead)} / ${tt(d.timelineEnd())}` : '';
     this.playBtn.innerHTML = icon(this.playing ? 'square' : 'play');
     this.audioBox.style.display = d.animated ? '' : 'none';
     this.audioSelChanged();

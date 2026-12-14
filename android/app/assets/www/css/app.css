@@ -227,7 +227,8 @@ textarea { resize: vertical; width: 100%; }
 #side .dock.grow { overflow: hidden; }
 
 /* ---------- 1.1: dragging frames + layers, audio strip, My projects */
-.frame { touch-action: pan-x; user-select: none; -webkit-user-select: none; }
+.frame { touch-action: none; user-select: none; -webkit-user-select: none; }
+.frame.armed { transform: translateY(-6px) scale(1.04); box-shadow: 0 6px 14px rgba(0,0,0,0.5); border-color: #ffcc33; transition: transform .12s; }
 .frame.dragging { opacity: 0.35; }
 .frame.ghost { position: fixed; z-index: 60; pointer-events: none; opacity: 0.9; transform: scale(1.06) rotate(-2deg);
   box-shadow: 0 8px 24px rgba(0,0,0,0.6); border-color: #ffcc33; background: var(--panel2); }

@@ -144,6 +144,24 @@ def _audio_args(key):
     return ["-c:a", "aac", "-b:a", "192k"]
 
 
+def loop_frames_to(frames, seconds):
+    """Repeat the frames (image, delay) until they last `seconds`; the last one is shortened to end exactly there."""
+    if not frames or sum(max(d, 0.0) for _, d in frames) <= 0:
+        return frames
+    out, t = [], 0.0
+    while t < seconds - 1e-6:
+        for img, d in frames:
+            d = max(d, 0.0)
+            if d <= 0:
+                continue
+            if t + d >= seconds - 1e-6:
+                out.append((img, seconds - t))
+                return out
+            out.append((img, d))
+            t += d
+    return out
+
+
 def video_seconds(frames, fps, repeat=1):
     """Exact length of the exported video (frames are rounded to whole video frames)."""
     t, prev, n = 0.0, 0, 0

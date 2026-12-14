@@ -8,7 +8,7 @@ arrow-left-right flip-horizontal-2 flip-vertical-2 rotate-cw rotate-ccw maximize
 sliders-horizontal merge blend ellipsis-vertical droplet circle-help info repeat skip-back step-back step-forward
 bold italic underline align-left align-center align-right replace pencil square-plus files file-down swatch-book
 clapperboard list arrow-up arrow-down scaling wand stamp music audio-lines volume-1 volume-2 volume-x
-grip-vertical folder-clock trending-up trending-down""".split()
+grip-vertical folder-clock trending-up trending-down repeat""".split()
 icons = {}
 for n in NAMES:
     svg = open(os.path.join(src, n + ".svg")).read()

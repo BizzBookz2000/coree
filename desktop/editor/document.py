@@ -423,11 +423,49 @@ class Document:
         return out
 
     def frame_at_time(self, t):
+        """Frame showing at timeline time t. Past the end of one pass the frames repeat (loops)."""
         starts = self.frame_starts()
+        p = starts[-1]
+        if p > 0 and t >= p:
+            passes = self.loop if self.loop > 0 else None
+            if passes is not None and t >= p * passes:
+                return max(0, len(self.frames) - 1)
+            t = t % p
         for i in range(len(self.frames)):
             if t < starts[i + 1]:
                 return i
         return max(0, len(self.frames) - 1)
+
+    def timeline_end(self):
+        """How long everything plays: loop forever = the frames keep repeating until the sound ends;
+        play N times = N passes of the frames (sound past that is cut)."""
+        p = self.total_duration() if self.animated else 0.0
+        if self.loop and self.loop > 0:
+            return p * self.loop
+        return max(p, self.audio_end())
+
+    def clip_length(self, c, end=None):
+        """Length of a clip on the timeline. A looping clip repeats until the end of the timeline,
+        or for its own set length."""
+        base = c["out"] - c["in"]
+        if not c.get("loop"):
+            return base
+        if c.get("len"):
+            return max(0.05, c["len"])
+        if end is None:
+            end = self.timeline_end()
+        return max(base, end - c["start"])
+
+    @staticmethod
+    def clip_src_time(c, ct):
+        """Where in the sound file a looping clip is, ct seconds after the clip starts."""
+        base = c["out"] - c["in"]
+        if not c.get("loop") or ct < base:
+            return c["in"] + ct
+        lf = c.get("loop_from")
+        lf = c["in"] if lf is None else min(max(0.0, lf), c["out"] - 0.02)
+        seg = max(0.02, c["out"] - lf)
+        return lf + ((ct - base) % seg)
 
     # ---- audio
     def audio_changed(self):
@@ -444,7 +482,7 @@ class Document:
         import uuid
         c = {"id": uuid.uuid4().hex[:10], "src": sid, "start": max(0.0, start), "in": max(0.0, src_in),
              "out": max(0.0, src_in) + max(0.01, length), "gain": 1.0, "fade_in": 0.0, "fade_out": 0.0,
-             "mute": False}
+             "mute": False, "loop": False, "loop_from": None, "len": None}
         self.audio_clips.append(c)
         self.audio_changed()
         return c
@@ -452,10 +490,26 @@ class Document:
     def split_audio_clip(self, clip, t):
         """Split `clip` at timeline time t. Returns the new right-hand clip, or None if t isn't inside it."""
         import uuid
-        length = clip["out"] - clip["in"]
+        length = self.clip_length(clip)
         cut = t - clip["start"]
         if cut <= 0.02 or cut >= length - 0.02:
             return None
+        if clip.get("loop"):
+            # the right part starts where the sound is at that moment and keeps looping from the same loop point
+            sp = self.clip_src_time(clip, cut)
+            lf = clip["in"] if clip.get("loop_from") is None else clip["loop_from"]
+            right = dict(clip, id=uuid.uuid4().hex[:10], start=t, loop_from=lf,
+                         len=(length - cut) if clip.get("len") else None, fade_in=0.0,
+                         fade_out=min(clip["fade_out"], length - cut), **{"in": sp})
+            if right["out"] - sp < 0.02:  # landed right at a loop seam
+                right["in"] = lf
+            clip["loop_from"] = lf
+            clip["len"] = cut
+            clip["fade_out"] = 0.0
+            clip["fade_in"] = min(clip["fade_in"], cut)
+            self.audio_clips.insert(self.audio_clips.index(clip) + 1, right)
+            self.audio_changed()
+            return right
         right = dict(clip, id=uuid.uuid4().hex[:10], start=t, **{"in": clip["in"] + cut})
         right["fade_in"] = 0.0
         right["fade_out"] = min(clip["fade_out"], length - cut)
@@ -467,7 +521,8 @@ class Document:
         return right
 
     def audio_end(self):
-        return max([c["start"] + c["out"] - c["in"] for c in self.audio_clips] or [0.0])
+        """End of the sound (clips that loop until the end count once)."""
+        return max([c["start"] + self.clip_length(c, 0.0) for c in self.audio_clips if not c.get("mute")] or [0.0])
 
     def used_audio_sources(self):
         used = {c["src"] for c in self.audio_clips}

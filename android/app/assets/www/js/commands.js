@@ -683,7 +683,7 @@ Object.assign(App.prototype, {
     if (!this.doc.animated) return;
     this.stopPlay();
     this.doc.goToFrame(clamp(i, 0, this.doc.frames.length - 1));
-    this.playhead = this.doc.frameStarts()[this.doc.currentFrame];
+    this.playhead = this.frameTime(this.doc.currentFrame);
     if (this.astrip) this.astrip.ensureVisible(this.playhead);
     this.changed(false);
   },
@@ -847,7 +847,7 @@ Object.assign(App.prototype, {
     const st = {
       key: presetKey || store.get('animFormat', 'gif'), size: big > 1920 ? Math.floor((1920 / big) * 100) : 100,
       fps: store.get('animFps', 30), repeat: Math.max(1, d.loop || 1), loop: d.loop, quality: store.get('animQuality', 85), bg: '#FFFFFF',
-      sound: AU.hasAudio(d),
+      sound: AU.hasAudio(d), loopToSound: AU.hasAudio(d) && d.loop === 0,
     };
     const body = h('div');
     const draw = () => {
@@ -869,7 +869,10 @@ Object.assign(App.prototype, {
         body.append(field({ key: 'fps', label: 'Frame rate', type: 'select', value: st.fps, options: [[12, '12 fps'], [15, '15 fps'], [24, '24 fps'], [25, '25 fps'], [30, '30 fps'], [60, '60 fps']], onInput: (v) => { st.fps = +v; } }, get));
         body.append(field({ key: 'repeat', label: 'Play the animation through', type: 'range', min: 1, max: 50, value: st.repeat, suffix: 'times', onInput: (v) => { st.repeat = v; } }, get));
         body.append(field({ key: 'q', label: 'Quality', type: 'range', min: 10, max: 100, value: st.quality, onInput: (v) => { st.quality = v; } }, get));
-        if (AU.hasAudio(d)) body.append(field({ key: 'snd', label: "Include the audio strip's sound", type: 'checkbox', value: st.sound, onInput: (v) => { st.sound = v; } }, get));
+        if (AU.hasAudio(d)) {
+          body.append(field({ key: 'snd', label: "Include the audio strip's sound", type: 'checkbox', value: st.sound, onInput: (v) => { st.sound = v; } }, get));
+          body.append(field({ key: 'lts', label: 'Loop forever: keep looping the frames until the sound ends', type: 'checkbox', value: st.loopToSound, onInput: (v) => { st.loopToSound = v; } }, get));
+        }
         else body.append(h('div', { class: 'dim' }, 'No sound - add some on the audio strip under the frames.'));
       } else if (AU.hasAudio(d)) {
         body.append(h('div', { class: 'dim' }, `${ext.toUpperCase()} files can't hold sound - pick MP4, MOV, M4V, WEBM or MKV to keep it.`));
@@ -901,10 +904,15 @@ Object.assign(App.prototype, {
     try {
       prog.set(0.02, 'Drawing frames…');
       await nextFrame();
-      const frames = A.collectFrames(d, st.size / 100);
+      let frames = A.collectFrames(d, st.size / 100);
+      let repeat = st.repeat;
+      if (st.sound && st.loopToSound && kind === 'video' && d.animated && AU.hasAudio(d)) {
+        frames = A.loopFramesTo(frames, Math.max(d.audioEnd(), frames.reduce((a, f) => a + Math.max(0, f.delay), 0)));
+        repeat = 1;
+      }
       prog.set(0.08, 'Encoding…');
       if (st.sound && kind === 'video' && AU.hasAudio(d)) prog.set(0.06, 'Mixing sound…');
-      const blob = await A.exportAnimation(frames, key, { fps: st.fps, repeat: st.repeat, loop: st.loop, quality: st.quality, background: st.bg, doc: d, sound: st.sound && kind === 'video' },
+      const blob = await A.exportAnimation(frames, key, { fps: st.fps, repeat, loop: st.loop, quality: st.quality, background: st.bg, doc: d, sound: st.sound && kind === 'video' },
         (done, total) => { prog.set(0.08 + 0.85 * (done / total), `Frame ${done} of ${total}`); return !prog.cancelled; });
       if (prog.cancelled) throw new A.Cancelled();
       prog.set(0.95, 'Saving…');
@@ -1314,8 +1322,8 @@ Object.assign(App.prototype, {
       '<b>Backgrounds:</b> Menu → Background: remove it (smart cut-out or plain backgrounds), one-step color, gradients, texture, a photo, a blurred photo, or an empty layer to paint on. Save as PNG to keep it see-through.',
       '<b>Colors:</b> the two swatches at the top. Tap the big one to create a color or type a code. Pick color takes one from the picture. Extract colors builds a palette from the picture. Tap a saved color to reuse it; hold it for more. Holding still with the Brush picks up the color under your finger.',
       '<b>Animation:</b> the film button. + frame copies the current frame; then move, show/hide or fade layers. The copy button next to it duplicates the frame AND its layers, so you can paint the new frame separately. Tween fills in the in-between frames. Set delays, tap Play, then Export as GIF, MP4, MOV, WEBM and more.',
-      '<b>Moving frames:</b> drag a frame up out of the strip, along, and back down to drop it in its new place. Hold a frame to pick several and drag them together. Double-tap a frame to set its delay.',
-      '<b>Sound:</b> in the Animation bar tap <b>Add sound</b>. Drag a clip to move it (it snaps to frames), drag its ends to trim, tap the ruler to move the red playhead, then split, fade in / out, raise or lower the volume. It plays with the animation and goes into MP4, MOV, WEBM and MKV exports.',
+      '<b>Moving frames:</b> hold a frame for a moment (or drag it up first), then drag it along the strip and let go - it snaps into place. A quick sideways swipe just scrolls. Hold a frame to pick several and drag them together. Double-tap a frame to set its delay.',
+      '<b>Sound:</b> in the Animation bar tap <b>Add sound</b>. Drag a clip to move it (it snaps to frames), drag its ends to trim, tap the ruler to move the red playhead, then split, fade in / out, raise or lower the volume. The loop button repeats a clip until the end (drag its right end to set how long, the yellow marker to set the loop point). With the frames on Loop forever they keep repeating while the sound plays, and exports can keep looping them until the sound ends. Sound goes into MP4, MOV, WEBM and MKV exports.',
       '<b>Saving:</b> the save button. Gallery, Files, or Share. A Project (.pie) keeps your layers, frames and sound and opens on the Windows and Mac versions too. Every picture or movie you save also keeps an editable copy in Menu → My projects, and opening that file again offers the project. Your work is also kept automatically if you leave the app.',
     ].filter(Boolean).map(g).join('')}</div>`;
     openSheet({ title: 'Quick guide', body: html, buttons: [{ label: 'Got it', kind: 'primary' }] });

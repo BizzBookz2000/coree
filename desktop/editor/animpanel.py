@@ -5,7 +5,7 @@ import os
 from PySide6.QtCore import Qt, QSize, QTimer, Signal, QItemSelectionModel, QElapsedTimer, QRect, QPoint, QEvent
 from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QPen, QPolygon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QFileDialog, QScrollBar,
+    QFileDialog, QScrollBar, QApplication,
     QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QToolButton, QComboBox, QLabel,
     QDialog, QFormLayout, QSpinBox, QCheckBox, QDialogButtonBox, QInputDialog, QMenu, QAbstractItemView,
     QDoubleSpinBox, QSlider, QPushButton, QStackedWidget, QMessageBox, QSizePolicy,
@@ -47,20 +47,22 @@ def time_text(t):
 
 # =============================================================================== frame strip
 class FrameStrip(QListWidget):
-    """The film strip. Frames can be dragged left / right and snap into their slot, plus keyboard control."""
+    """The film strip. Press a frame and drag it left / right: a yellow bar shows where it will snap in, release to
+    drop it there. Several selected frames move together. Plus keyboard control."""
 
     def __init__(self, panel):
         super().__init__()
         self.panel = panel
         self._slot = None
-        self.setDragEnabled(True)
-        self.setAcceptDrops(True)
-        self.viewport().setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDrop)
-        self.setDefaultDropAction(Qt.MoveAction)
-        self.setDropIndicatorShown(False)  # we draw our own insertion bar
-        self.setAutoScroll(True)
-        self.setAutoScrollMargin(40)
+        self._press = None      # (pos, row) of a press on a frame
+        self._dragging = None   # rows being dragged
+        self._ghost = None
+        self._mouse_x = 0
+        self.setDragEnabled(False)  # our own mouse drag below is simpler and works the same everywhere
+        self.setMouseTracking(True)
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setInterval(30)
+        self._scroll_timer.timeout.connect(self._auto_scroll)
 
     def _slot_at(self, pos):
         """Where a drop at `pos` lands: the index of the gap between frames (0 .. count)."""
@@ -70,47 +72,88 @@ class FrameStrip(QListWidget):
                 slot = r + 1
         return slot
 
-    def dragEnterEvent(self, e):
-        if e.source() is self:
-            e.setDropAction(Qt.CopyAction)
-            e.accept()
-            self._slot = self._slot_at(e.position().toPoint())
-            self.viewport().update()
-        else:
-            e.ignore()
+    def mousePressEvent(self, e):
+        it = self.itemAt(e.position().toPoint())
+        if e.button() == Qt.LeftButton and it is not None:
+            self._press = (e.position().toPoint(), self.row(it))
+        super().mousePressEvent(e)
 
-    def dragMoveEvent(self, e):
-        if e.source() is self:
-            e.setDropAction(Qt.CopyAction)
-            e.accept()
-            s = self._slot_at(e.position().toPoint())
+    def mouseMoveEvent(self, e):
+        pos = e.position().toPoint()
+        if self._dragging is None and self._press and e.buttons() & Qt.LeftButton:
+            if (pos - self._press[0]).manhattanLength() >= QApplication.startDragDistance():
+                self._start_drag(pos)
+        if self._dragging is not None:
+            self._mouse_x = pos.x()
+            self._move_ghost(pos)
+            s = self._slot_at(pos)
             if s != self._slot:
                 self._slot = s
                 self.viewport().update()
-            super().dragMoveEvent(e)  # keeps auto-scroll at the edges working
-            e.setDropAction(Qt.CopyAction)
-            e.accept()
-        else:
-            e.ignore()
+            return  # no rubber-band selection while dragging
+        super().mouseMoveEvent(e)
 
-    def dragLeaveEvent(self, e):
-        self._slot = None
-        self.viewport().update()
-        super().dragLeaveEvent(e)
-
-    def dropEvent(self, e):
-        slot = self._slot if self._slot is not None else self._slot_at(e.position().toPoint())
-        self._slot = None
-        self.viewport().update()
-        if e.source() is not self:
-            e.ignore()
+    def mouseReleaseEvent(self, e):
+        if self._dragging is not None:
+            rows, slot = self._dragging, self._slot_at(e.position().toPoint())
+            self._end_drag()
+            self.panel.move_frames(rows, slot)
             return
-        # CopyAction so Qt itself doesn't remove the dragged items: the document is reordered and the strip rebuilt
-        e.setDropAction(Qt.CopyAction)
-        e.accept()
-        rows = sorted(self.row(i) for i in self.selectedItems())
-        if rows:
-            QTimer.singleShot(0, lambda: self.panel.move_frames(rows, slot))
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+    def _start_drag(self, pos):
+        row = self._press[1]
+        sel = sorted(self.row(i) for i in self.selectedItems())
+        rows = sel if row in sel and len(sel) > 1 else [row]
+        self.panel.stop()
+        self._dragging = rows
+        self._slot = self._slot_at(pos)
+        g = QLabel(self.viewport())
+        pm = self.item(row).icon().pixmap(THUMB)
+        g.setPixmap(pm)
+        g.setStyleSheet("border:2px solid #ffcc33; background:#222;")
+        g.setToolTip("")
+        g.adjustSize()
+        g.setWindowOpacity(0.85)
+        g.setAttribute(Qt.WA_TransparentForMouseEvents)
+        if len(rows) > 1:
+            n = QLabel(str(len(rows)), g)
+            n.setStyleSheet("background:#ffcc33;color:#000;border-radius:8px;padding:0 5px;font-weight:bold;")
+            n.move(2, 2)
+        g.show()
+        self._ghost = g
+        self.viewport().setCursor(Qt.ClosedHandCursor)
+        self._scroll_timer.start()
+
+    def _move_ghost(self, pos):
+        if self._ghost:
+            self._ghost.move(pos.x() - self._ghost.width() // 2, max(0, pos.y() - self._ghost.height() // 2 - 6))
+
+    def _auto_scroll(self):
+        sb = self.horizontalScrollBar()
+        w = self.viewport().width()
+        if self._mouse_x < 40:
+            sb.setValue(sb.value() - 14)
+        elif self._mouse_x > w - 40:
+            sb.setValue(sb.value() + 14)
+        else:
+            return
+        s = self._slot_at(QPoint(self._mouse_x, 10))
+        if s != self._slot:
+            self._slot = s
+            self.viewport().update()
+
+    def _end_drag(self):
+        self._scroll_timer.stop()
+        if self._ghost:
+            self._ghost.deleteLater()
+            self._ghost = None
+        self._dragging = None
+        self._press = None
+        self._slot = None
+        self.viewport().unsetCursor()
+        self.viewport().update()
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -150,7 +193,9 @@ class FrameStrip(QListWidget):
         shift = bool(mods & Qt.ShiftModifier)
         p, main = self.panel, self.panel.main
         n = len(p.doc.frames)
-        if k in (Qt.Key_Delete, Qt.Key_Backspace):
+        if k == Qt.Key_Escape and self._dragging is not None:
+            self._end_drag()
+        elif k in (Qt.Key_Delete, Qt.Key_Backspace):
             main.anim_delete_frames()
         elif k in (Qt.Key_Left, Qt.Key_Right) and ctrl:
             main.anim_move_frame(-1 if k == Qt.Key_Left else 1)
@@ -206,7 +251,7 @@ class AudioStrip(QWidget):
         return max(0.0, (x + self.offset - 4) / self.pps)
 
     def content_width(self):
-        end = max(self.doc.total_duration() if self.doc.animated else 0.0, self.doc.audio_end()) + 2.0
+        end = max(self.doc.timeline_end() if self.doc.animated else 0.0, self.doc.audio_end()) + 2.0
         return int(end * self.pps) + 8
 
     def clip(self, cid=None):
@@ -215,8 +260,13 @@ class AudioStrip(QWidget):
 
     def clip_rect(self, c):
         x0 = self.x_of(c["start"])
-        x1 = self.x_of(c["start"] + c["out"] - c["in"])
+        x1 = self.x_of(c["start"] + self.doc.clip_length(c))
         return x0, x1, self.RULER + 3, self.height() - 3
+
+    def loop_x(self, c):
+        """x of a looping clip's loop point (in its first pass)."""
+        lf = c["in"] if c.get("loop_from") is None else c["loop_from"]
+        return self.x_of(c["start"] + max(0.0, lf - c["in"]))
 
     def clip_at(self, x, y):
         if y < self.RULER:
@@ -228,7 +278,7 @@ class AudioStrip(QWidget):
         return None
 
     def fit(self):
-        total = max(self.doc.total_duration() if self.doc.animated else 0.0, self.doc.audio_end(), 1.0)
+        total = max(self.doc.timeline_end() if self.doc.animated else 0.0, self.doc.audio_end(), 1.0)
         self.pps = max(8.0, min(400.0, (self.width() - 40) / total))
         self.offset = 0
         self.panel._sync_scroll()
@@ -257,19 +307,34 @@ class AudioStrip(QWidget):
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor(38, 38, 42))
         p.fillRect(0, 0, w, self.RULER, QColor(52, 52, 58))
-        total = doc.total_duration() if doc.animated else 0.0
-        # frames along the ruler: current frame shaded, a tick at every frame start
+        total = doc.timeline_end() if doc.animated else 0.0
+        # frames along the ruler: a tick at every frame start, repeated for every loop of the frames;
+        # the frame showing is shaded
         if doc.animated:
             starts = doc.frame_starts()
+            pas = starts[-1]
             cf = doc.current_frame
-            p.fillRect(self.x_of(starts[cf]), 0, max(2, self.x_of(starts[cf + 1]) - self.x_of(starts[cf])),
-                       self.RULER, QColor(70, 95, 140))
-            p.setPen(QColor(120, 140, 175))
-            for s in starts[:-1]:
-                x = self.x_of(s)
-                if 0 <= x <= w:
-                    p.drawLine(x, self.RULER - 6, x, self.RULER)
-            # past the end of the animation is greyed: it isn't exported
+            k0 = int(self.panel.playhead // pas) if pas > 0 else 0
+            if pas > 0 and k0 * pas + starts[cf] > self.panel.playhead + 1e-6:
+                k0 = max(0, k0 - 1)
+            sx0 = self.x_of(k0 * pas + starts[cf])
+            p.fillRect(sx0, 0, max(2, int((starts[cf + 1] - starts[cf]) * self.pps)), self.RULER, QColor(70, 95, 140))
+            k = 0
+            while pas > 0 and k * pas < max(total, pas) and self.x_of(k * pas) < w:
+                if self.x_of((k + 1) * pas) >= 0:
+                    p.setPen(QColor(120, 140, 175) if k == 0 else QColor(95, 105, 130))
+                    for s0 in starts[:-1]:
+                        x = self.x_of(k * pas + s0)
+                        if 0 <= x <= w:
+                            p.drawLine(x, self.RULER - (6 if s0 else 12), x, self.RULER)
+                    if k:
+                        xk = self.x_of(k * pas)
+                        p.setPen(QPen(QColor(150, 160, 190, 120), 1, Qt.DotLine))
+                        p.drawLine(xk, self.RULER, xk, h)
+                k += 1
+                if k > 2000:
+                    break
+            # past the end is greyed: it isn't played or exported
             xe = self.x_of(total)
             if xe < w:
                 p.fillRect(max(0, xe), self.RULER, w - max(0, xe), h - self.RULER, QColor(0, 0, 0, 70))
@@ -309,14 +374,15 @@ class AudioStrip(QWidget):
                 peaks = None
             mid = (y0 + y1) // 2
             half = (y1 - y0) // 2 - 3
-            length = c["out"] - c["in"]
+            length = doc.clip_length(c)
             if peaks is not None and len(peaks):
                 norm = 1.0 / max(0.125, float(peaks.max()))  # quiet recordings are drawn bigger
                 p.setPen(QColor(200, 240, 230) if not c.get("mute") else QColor(150, 150, 150))
                 for x in range(max(x0, 0), min(x1, w)):
                     ct = (x - x0) / self.pps
-                    i0 = int((c["in"] + ct) * audio.PEAK_RATE)
-                    i1 = max(i0 + 1, int((c["in"] + ct + 1.0 / self.pps) * audio.PEAK_RATE))
+                    st = doc.clip_src_time(c, ct)
+                    i0 = int(st * audio.PEAK_RATE)
+                    i1 = max(i0 + 1, int((st + 1.0 / self.pps) * audio.PEAK_RATE))
                     if i0 >= len(peaks):
                         break
                     v = float(peaks[i0:i1].max())
@@ -340,11 +406,36 @@ class AudioStrip(QWidget):
                 p.setBrush(QColor(255, 255, 255))
                 p.drawRect(fi - 4, y0, 8, 8)
                 p.drawRect(fo - 4, y0, 8, 8)
+            # looping: a dotted line where every repeat starts, and the loop point (yellow) when selected
+            if c.get("loop"):
+                base_len = c["out"] - c["in"]
+                lf = c["in"] if c.get("loop_from") is None else c["loop_from"]
+                seg = max(0.02, c["out"] - lf)
+                p.setPen(QPen(QColor(255, 204, 51, 170), 1, Qt.DotLine))
+                tt = base_len
+                n = 0
+                while tt < length - 1e-3 and n < 500:
+                    xr = self.x_of(c["start"] + tt)
+                    if xr > w:
+                        break
+                    if xr >= 0:
+                        p.drawLine(xr, y0, xr, y1)
+                        p.drawText(xr + 2, y0 + 11, "↻")
+                    tt += seg
+                    n += 1
+                if sel:
+                    lx = self.loop_x(c)
+                    p.setPen(QPen(QColor("#ffcc33"), 2))
+                    p.drawLine(lx, y0 + 2, lx, y1 - 2)
+                    p.setBrush(QColor("#ffcc33"))
+                    p.setPen(Qt.NoPen)
+                    p.drawPolygon(QPolygon([QPoint(lx - 6, y1), QPoint(lx + 6, y1), QPoint(lx, y1 - 9)]))
             # label
             p.setPen(QColor(255, 255, 255))
             name = doc.audio_sources.get(c["src"], {}).get("name", "?")
             vol = int(round(c.get("gain", 1.0) * 100))
-            label = "%s%s%s" % ("🔇 " if c.get("mute") else "", name, "  %d%%" % vol if vol != 100 else "")
+            label = "%s%s%s%s" % ("🔇 " if c.get("mute") else "", "🔁 " if c.get("loop") else "", name,
+                                  "  %d%%" % vol if vol != 100 else "")
             p.drawText(QRect(x0 + 6, y1 - 16, max(0, x1 - x0 - 10), 14), Qt.AlignLeft | Qt.AlignVCenter,
                        p.fontMetrics().elidedText(label, Qt.ElideRight, max(0, x1 - x0 - 10)))
             if sel:
@@ -370,10 +461,15 @@ class AudioStrip(QWidget):
             return t
         cands = [0.0, self.panel.playhead]
         if self.doc.animated:
-            cands += self.doc.frame_starts()
+            st = self.doc.frame_starts()
+            pas, end = st[-1], max(self.doc.timeline_end(), st[-1]) + 30
+            k = 0
+            while pas > 0 and k * pas <= end and k < 400:
+                cands += [k * pas + s0 for s0 in st]
+                k += 1
         for c in self.doc.audio_clips:
             if c["id"] != exclude:
-                cands += [c["start"], c["start"] + c["out"] - c["in"]]
+                cands += [c["start"], c["start"] + self.doc.clip_length(c)]
         best = min(cands, key=lambda s: abs(s - t))
         return best if abs(best - t) * self.pps <= 8 else t
 
@@ -394,13 +490,16 @@ class AudioStrip(QWidget):
             self._drag = {"mode": "scrub"}
             self.panel.seek(self.t_of(x))
             return
+        was_sel = self.selected == c["id"]
         self.selected = c["id"]
         self.panel._audio_selection_changed()
         x0, x1, y0, y1 = self.clip_rect(c)
-        length = c["out"] - c["in"]
+        length = self.doc.clip_length(c)
         fi = self.x_of(c["start"] + c["fade_in"])
         fo = self.x_of(c["start"] + length - c["fade_out"])
-        if y <= y0 + 10 and abs(x - fi) <= 6:
+        if c.get("loop") and was_sel and y >= y1 - 12 and abs(x - self.loop_x(c)) <= 7:
+            mode = "loop_pt"
+        elif y <= y0 + 10 and abs(x - fi) <= 6:
             mode = "fade_in"
         elif y <= y0 + 10 and abs(x - fo) <= 6:
             mode = "fade_out"
@@ -420,12 +519,14 @@ class AudioStrip(QWidget):
             c = self.clip_at(x, y)
             cur = Qt.ArrowCursor
             if c:
-                x0, x1, y0, _ = self.clip_rect(c)
-                length = c["out"] - c["in"]
+                x0, x1, y0, y1 = self.clip_rect(c)
+                length = self.doc.clip_length(c)
                 fi = self.x_of(c["start"] + c["fade_in"])
                 fo = self.x_of(c["start"] + length - c["fade_out"])
                 if c["id"] == self.selected and y <= y0 + 10 and (abs(x - fi) <= 6 or abs(x - fo) <= 6):
                     cur = Qt.PointingHandCursor
+                elif c["id"] == self.selected and c.get("loop") and y >= y1 - 12 and abs(x - self.loop_x(c)) <= 7:
+                    cur = Qt.SizeHorCursor
                 elif abs(x - x0) <= self.EDGE or abs(x - x1) <= self.EDGE:
                     cur = Qt.SizeHorCursor
                 else:
@@ -449,7 +550,7 @@ class AudioStrip(QWidget):
             c.update(cur)
             d["undo"] = True
         alt = bool(e.modifiers() & Qt.AltModifier)
-        length = o["out"] - o["in"]
+        length = self.doc.clip_length(o)
         try:
             from . import audio
             src_len = audio.duration_of(self.doc, c["src"])
@@ -468,11 +569,25 @@ class AudioStrip(QWidget):
             new_in = max(0.0, min(new_in, o["out"] - 0.05))
             c["in"] = new_in
             c["start"] = max(0.0, o["start"] + (new_in - o["in"]))
-            c["fade_in"] = min(c["fade_in"], c["out"] - c["in"])
+            if c.get("loop"):
+                if o.get("len"):
+                    c["len"] = max(0.05, o["len"] - (new_in - o["in"]))
+                if c.get("loop_from") is not None and c["loop_from"] < new_in:
+                    c["loop_from"] = new_in
+            c["fade_in"] = min(c["fade_in"], self.doc.clip_length(c))
         elif d["mode"] == "trim_r":
             new_end = self._snap(o["start"] + length + dt, c["id"], alt)
-            c["out"] = max(o["in"] + 0.05, min(src_len, o["in"] + new_end - o["start"]))
-            c["fade_out"] = min(c["fade_out"], c["out"] - c["in"])
+            if c.get("loop"):  # a looping clip can be stretched as long as you like
+                c["len"] = max(0.05, new_end - o["start"])
+            else:
+                c["out"] = max(o["in"] + 0.05, min(src_len, o["in"] + new_end - o["start"]))
+            c["fade_out"] = min(c["fade_out"], self.doc.clip_length(c))
+        elif d["mode"] == "loop_pt":
+            lf0 = o["in"] if o.get("loop_from") is None else o["loop_from"]
+            t_new = self._snap(o["start"] + (lf0 - o["in"]) + dt, c["id"], alt)
+            c["loop_from"] = round(max(o["in"], min(o["out"] - 0.05, o["in"] + t_new - o["start"])), 4)
+            self.panel.main.statusBar().showMessage("Loop point: repeats start %s into the sound" %
+                                                    time_text(c["loop_from"]), 2000)
         elif d["mode"] == "fade_in":
             c["fade_in"] = round(max(0.0, min(length - c["fade_out"], o["fade_in"] + dt)), 3)
         elif d["mode"] == "fade_out":
@@ -504,7 +619,7 @@ class AudioStrip(QWidget):
             self.update()
         e.accept()
 
-    KEYS = {Qt.Key_Delete, Qt.Key_Backspace, Qt.Key_S, Qt.Key_M, Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right,
+    KEYS = {Qt.Key_Delete, Qt.Key_Backspace, Qt.Key_S, Qt.Key_M, Qt.Key_L, Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right,
             Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus}
 
     def event(self, e):
@@ -524,6 +639,8 @@ class AudioStrip(QWidget):
             p.audio_split()
         elif k == Qt.Key_M and not ctrl:
             p.audio_mute()
+        elif k == Qt.Key_L and not ctrl:
+            p.audio_loop()
         elif k == Qt.Key_Up:
             p.audio_nudge_volume(0.1)
         elif k == Qt.Key_Down:
@@ -566,6 +683,12 @@ class AudioStrip(QWidget):
             m.addAction("Fade Out", lambda: self.panel.audio_fade("out"))
             m.addAction("Volume…", self.panel.audio_volume_dialog)
             m.addAction("Unmute  (M)" if c.get("mute") else "Mute  (M)", self.panel.audio_mute)
+            m.addSeparator()
+            m.addAction("Loop Off  (L)" if c.get("loop") else "Loop  (L)", self.panel.audio_loop)
+            m.addAction("Set Loop Point at Playhead", self.panel.audio_loop_point_here)
+            if c.get("loop") and c.get("len"):
+                m.addAction("Loop Until the End", self.panel.audio_loop_to_end)
+            m.addSeparator()
             m.addAction("Move Start to Playhead", self.panel.audio_to_playhead)
             m.addAction("Duplicate Clip", self.panel.audio_duplicate)
             m.addAction("Delete Clip  (Del)", self.panel.audio_delete)
@@ -605,10 +728,10 @@ class AudioPreview:
         from . import audio
         if not self.ok or not audio.has_audio(doc):
             return False
-        key = (id(doc), doc.audio_version, round(doc.total_duration(), 4))
+        key = (id(doc), doc.audio_version, round(doc.timeline_end(), 4), doc.loop)
         if key != self._key:
             self.stop()
-            path = audio.mix_to_wav(doc, doc.total_duration() + 0.25)
+            path = audio.mix_to_wav(doc, doc.timeline_end() + 0.25)
             from PySide6.QtCore import QUrl
             self.player.setSource(QUrl())
             self._remove_file()
@@ -804,6 +927,10 @@ class AnimationPanel(QWidget):
         self.vol_label.setMinimumWidth(38)
         arow.addWidget(self.vol_label)
         self.mute_btn = btn("Mute", "Mute / unmute the selected clip (M)", self.audio_mute, row=arow)
+        self.loop_btn = btn("🔁 Loop", "Loop the selected clip (L): it repeats until the end. Drag its right end to "
+                            "choose how long; drag the yellow marker at its bottom to set where each repeat "
+                            "starts (the loop point). Click again to turn looping off.", self.audio_loop, row=arow)
+        self.loop_btn.setCheckable(True)
         btn("🗑", "Delete the selected clip (Delete)", self.audio_delete, row=arow)
         arow.addStretch(1)
         self.audio_info = QLabel("")
@@ -891,12 +1018,10 @@ class AnimationPanel(QWidget):
             self.info.setText("")
         else:
             if not self.playing:
-                starts = doc.frame_starts()
-                cf = doc.current_frame
-                if not (starts[cf] <= self.playhead < starts[cf + 1]):
-                    self.playhead = starts[cf]
+                if self.playhead > doc.timeline_end() + 1e-6 or doc.frame_at_time(self.playhead) != doc.current_frame:
+                    self.playhead = self._frame_time(doc.current_frame)
             self.info.setText("Frame %d of %d  ·  %s / %s" % (doc.current_frame + 1, len(doc.frames),
-                                                              time_text(self.playhead), time_text(doc.total_duration())))
+                                                              time_text(self.playhead), time_text(doc.timeline_end())))
             d = doc.frames[doc.current_frame]["delay"]
             idx = next((i for i, (_, v) in enumerate(DELAYS) if abs(v - d) < 1e-6), None)
             self.delay.blockSignals(True)
@@ -935,9 +1060,18 @@ class AnimationPanel(QWidget):
         self.stop()
         i = max(0, min(i, len(self.doc.frames) - 1))
         self.doc.go_to_frame(i)
-        self.playhead = self.doc.frame_starts()[i]
+        self.playhead = self._frame_time(i)
         self.audio_strip.ensure_visible(self.playhead)
         self.main.on_frame_changed()
+
+    def _frame_time(self, i):
+        """Start of frame i in the loop of the frames the playhead is in (so stepping doesn't jump back to 0)."""
+        doc = self.doc
+        st = doc.frame_starts()
+        pas = st[-1]
+        k = int(self.playhead // pas) if pas > 0 else 0
+        t = k * pas + st[i]
+        return t if t < doc.timeline_end() - 1e-6 else st[i]
 
     def seek(self, t):
         """Move the playhead to time t (seconds) and show the frame at that time."""
@@ -945,8 +1079,9 @@ class AnimationPanel(QWidget):
         if not doc.animated:
             return
         t = max(0.0, t)
+        t = min(t, max(0.0, doc.timeline_end() - 0.001))
         if self.playing:
-            total = doc.total_duration()
+            total = doc.timeline_end()
             self._t0 = min(t, max(0.0, total - 0.001))
             self._clock.restart()
             self.preview.start(self._t0)
@@ -1049,10 +1184,13 @@ class AnimationPanel(QWidget):
         self.vol.blockSignals(False)
         self.vol_label.setText("%d%%" % self.vol.value())
         self.mute_btn.setText("Unmute" if c and c.get("mute") else "Mute")
+        self.loop_btn.blockSignals(True)
+        self.loop_btn.setChecked(bool(c and c.get("loop")))
+        self.loop_btn.blockSignals(False)
         if c:
             name = self.doc.audio_sources.get(c["src"], {}).get("name", "")
             self.audio_info.setText("%s  ·  %s – %s" % (name[:28], time_text(c["start"]),
-                                                       time_text(c["start"] + c["out"] - c["in"])))
+                                                       time_text(c["start"] + self.doc.clip_length(c))))
         else:
             n = len(self.doc.audio_clips)
             self.audio_info.setText("%d clip%s" % (n, "" if n == 1 else "s") if n else "")
@@ -1061,7 +1199,7 @@ class AnimationPanel(QWidget):
     def _target_clip(self):
         c = self.audio_strip.clip()
         if c is None:
-            under = [c for c in self.doc.audio_clips if c["start"] <= self.playhead < c["start"] + c["out"] - c["in"]]
+            under = [c for c in self.doc.audio_clips if c["start"] <= self.playhead < c["start"] + self.doc.clip_length(c)]
             c = under[-1] if under else (self.doc.audio_clips[-1] if len(self.doc.audio_clips) == 1 else None)
             if c:
                 self.audio_strip.selected = c["id"]
@@ -1124,8 +1262,8 @@ class AnimationPanel(QWidget):
     def audio_split(self):
         doc = self.doc
         c = self.audio_strip.clip()
-        targets = [c] if c and c["start"] < self.playhead < c["start"] + c["out"] - c["in"] else \
-            [c for c in doc.audio_clips if c["start"] < self.playhead < c["start"] + c["out"] - c["in"]]
+        targets = [c] if c and c["start"] < self.playhead < c["start"] + doc.clip_length(c) else \
+            [c for c in doc.audio_clips if c["start"] < self.playhead < c["start"] + doc.clip_length(c)]
         if not targets:
             self.main.statusBar().showMessage("Move the red playhead over a clip (click the ruler), then Split.", 5000)
             return
@@ -1144,7 +1282,7 @@ class AnimationPanel(QWidget):
             return
         self.stop()
         self.doc.push_undo()
-        length = c["out"] - c["in"]
+        length = self.doc.clip_length(c)
         key = "fade_in" if which == "in" else "fade_out"
         other = "fade_out" if which == "in" else "fade_in"
         if c[key] > 0:
@@ -1204,12 +1342,59 @@ class AnimationPanel(QWidget):
         self.audio_strip.selected = None
         self._audio_edited("Clip deleted (Ctrl+Z to undo)")
 
+    def audio_loop(self):
+        """Loop on / off for the selected clip."""
+        c = self._target_clip()
+        if not c:
+            self._audio_selection_changed()
+            return
+        self.stop()
+        self.doc.push_undo()
+        if c.get("loop"):
+            length = self.doc.clip_length(c)
+            c["loop"] = False
+            c["len"] = None
+            c["fade_out"] = min(c["fade_out"], c["out"] - c["in"])
+            c["fade_in"] = min(c["fade_in"], c["out"] - c["in"])
+            self._audio_edited("Loop off: the clip plays once (it was %s)" % time_text(length))
+        else:
+            c["loop"] = True
+            c["len"] = None
+            if c.get("loop_from") is None:
+                c["loop_from"] = c["in"]
+            self._audio_edited("Looping until the end. Drag the right end to choose how long, and the yellow marker "
+                               "to set the loop point.")
+
+    def audio_loop_point_here(self):
+        c = self._target_clip()
+        if not c:
+            return
+        ct = self.playhead - c["start"]
+        if not (0 <= ct < c["out"] - c["in"]):
+            self.main.statusBar().showMessage("Put the red playhead inside the clip's first play-through, then try again.",
+                                              5000)
+            return
+        self.doc.push_undo()
+        c["loop"] = True
+        c["loop_from"] = round(c["in"] + ct, 4)
+        self._audio_edited("Loop point set: repeats start %s into the sound" % time_text(c["loop_from"]))
+
+    def audio_loop_to_end(self):
+        c = self._target_clip()
+        if c:
+            self.doc.push_undo()
+            c["loop"] = True
+            c["len"] = None
+            if c.get("loop_from") is None:
+                c["loop_from"] = c["in"]
+            self._audio_edited("Looping until the end")
+
     def audio_duplicate(self):
         import uuid
         c = self._target_clip()
         if c:
             self.doc.push_undo()
-            n = dict(c, id=uuid.uuid4().hex[:10], start=c["start"] + c["out"] - c["in"])
+            n = dict(c, id=uuid.uuid4().hex[:10], start=c["start"] + self.doc.clip_length(c))
             self.doc.audio_clips.append(n)
             self.audio_strip.selected = n["id"]
             self._audio_edited("Clip duplicated")
@@ -1231,16 +1416,16 @@ class AnimationPanel(QWidget):
     def play(self):
         from . import audio
         doc = self.doc
-        total = doc.total_duration() if doc.animated else 0.0
+        total = doc.timeline_end() if doc.animated else 0.0
         if not doc.animated or (len(doc.frames) < 2 and not audio.has_audio(doc)) or total <= 0:
             self.main.statusBar().showMessage("Add at least 2 frames (with a delay) to play the animation.", 4000)
             return
         doc.capture_frame()
         starts = doc.frame_starts()
-        t = self.playhead if starts[doc.current_frame] <= self.playhead < starts[doc.current_frame + 1] \
-            else starts[doc.current_frame]
-        if doc.current_frame == len(doc.frames) - 1 and len(doc.frames) > 1:
-            t = 0.0  # at the end: start over
+        t = self.playhead if doc.frame_at_time(self.playhead) == doc.current_frame else self._frame_time(doc.current_frame)
+        last = max(doc.frames[-1]["delay"], 1e-3)
+        if doc.current_frame == len(doc.frames) - 1 and t >= total - last - 1e-6:
+            t = 0.0  # on the very last frame: start over
         try:
             self.main.busy(self.preview.prepare, doc)
         except Exception as e:
@@ -1260,25 +1445,23 @@ class AnimationPanel(QWidget):
         if not self.playing:
             return
         doc = self.doc
-        total = self._starts[-1]
+        total = doc.timeline_end()
         t = self._t0 + self._clock.elapsed() / 1000.0
         ap = self.preview.position()
         if ap is not None and ap < total and abs(ap - t) > 0.08:  # keep the pictures in step with the sound
             self._t0 += ap - t
             t = ap
         if t >= total:
-            if self._plays_left == 1:
+            # loop forever: start again from the top (frames AND sound); play N times: that was the last loop
+            if doc.loop != 0:
                 self.stop()
                 return
-            if self._plays_left > 1:
-                self._plays_left -= 1
             t = (t - total) % total if total > 0 else 0.0
             self._t0 = t
             self._clock.restart()
             self.preview.start(t)
         self.playhead = t
-        i = bisect.bisect_right(self._starts, t) - 1
-        i = max(0, min(i, len(doc.frames) - 1))
+        i = doc.frame_at_time(t)
         if i != doc.current_frame:
             doc.go_to_frame(i, capture=False)
             self.main.canvas.update()
@@ -1416,6 +1599,15 @@ class ExportAnimationDialog(QDialog):
         if not self.has_sound:
             self.sound.setText("No sound (add some on the audio strip)")
         f.addRow("Sound", self.sound)
+        self.loop_sound = QCheckBox("Loop forever: keep looping the frames until the sound ends")
+        self.loop_sound.setToolTip("The frames repeat over and over for the whole length of the sound. "
+                                   "Untick to use 'Play through' instead (the sound is cut where the frames stop).")
+        self.loop_sound.setChecked(self.has_sound and doc.loop == 0)
+        self.loop_sound.setEnabled(self.has_sound)
+        self.sound.toggled.connect(lambda on: self.loop_sound.setEnabled(on))
+        self.loop_sound.toggled.connect(lambda on: self.repeat.setEnabled(not on))
+        self.repeat.setEnabled(not self.loop_sound.isChecked())
+        f.addRow("", self.loop_sound)
 
         self.bg = QComboBox()
         self.bg.addItems(["White", "Black", "Primary color"])
@@ -1448,6 +1640,7 @@ class ExportAnimationDialog(QDialog):
         self._set_row(self.repeat, video)
         self._set_row(self.loop, kind == "image")
         self._set_row(self.sound, video)
+        self._set_row(self.loop_sound, video)
         self._set_row(self.quality, key in ("webp", "mp4", "mov", "m4v", "mkv", "avi", "webm", "seq_jpg"))
         self.q_label.setVisible(self.quality.isVisible())
         self._set_row(self.bg, not alpha)
@@ -1462,7 +1655,8 @@ class ExportAnimationDialog(QDialog):
             self.settings.setValue("anim_quality", self.quality.value())
         return dict(key=key, scale=self.size.value() / 100.0, fps=self.fps.value(), repeat=self.repeat.value(),
                     loop=LOOPS[self.loop.currentIndex()][1], quality=self.quality.value(), background=bg,
-                    sound=self.has_sound and self.sound.isChecked())
+                    sound=self.has_sound and self.sound.isChecked(),
+                    loop_to_sound=self.has_sound and self.sound.isChecked() and self.loop_sound.isChecked())
 
 
 class OpenVideoDialog(QDialog):

@@ -236,7 +236,8 @@ export async function readProject(bytes) {
     for (const c of au.clips || []) {
       if (!doc.audioSources[c.src]) continue;
       doc.audioClips.push({ id: c.id || Math.random().toString(16).slice(2, 12), src: c.src, start: +c.start || 0, in: +c.in || 0,
-        out: +c.out || 0, gain: c.gain ?? 1, fade_in: +c.fade_in || 0, fade_out: +c.fade_out || 0, mute: !!c.mute });
+        out: +c.out || 0, gain: c.gain ?? 1, fade_in: +c.fade_in || 0, fade_out: +c.fade_out || 0, mute: !!c.mute,
+        loop: !!c.loop, loop_from: c.loop_from == null ? null : +c.loop_from, len: c.len ? +c.len : null });
     }
   }
   doc.dirty = false;

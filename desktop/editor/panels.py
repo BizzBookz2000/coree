@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QListWidget, QListWidgetItem, QPushButton,
     QToolButton, QSlider, QLabel, QComboBox, QLineEdit, QColorDialog, QDialog, QPlainTextEdit,
     QFontComboBox, QSpinBox, QCheckBox, QDialogButtonBox, QFormLayout, QMenu, QFileDialog,
-    QMessageBox, QDoubleSpinBox, QSizePolicy, QAbstractItemView,
+    QMessageBox, QDoubleSpinBox, QSizePolicy, QAbstractItemView, QApplication,
 )
 
 from .document import BLEND_MODES, FMT, blank_image
@@ -45,46 +45,71 @@ def thumbnail(img, size=40):
 
 # =================================================================== Layers
 class LayerList(QListWidget):
-    """Layer list: drag a layer up or down to restack it; Delete / Ctrl+arrows from the keyboard."""
+    """Layer list: press a layer and drag it up or down to restack it (a yellow line shows where it goes);
+    Delete / Ctrl+arrows from the keyboard."""
 
     def __init__(self, panel):
         super().__init__()
         self.panel = panel
-        self.setDragEnabled(True)
-        self.setAcceptDrops(True)
-        self.viewport().setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.InternalMove)
-        self.setDefaultDropAction(Qt.MoveAction)
-        self.setDropIndicatorShown(True)
+        self._press = None
+        self._drag = None
+        self._slot = None
 
-    def dropEvent(self, e):
-        if e.source() is not self or self.currentRow() < 0:
-            e.ignore()
-            return
-        src = self.currentRow()
+    def _slot_at(self, y):
+        slot = 0
+        for r in range(self.count()):
+            if y > self.visualItemRect(self.item(r)).center().y():
+                slot = r + 1
+        return slot
+
+    def mousePressEvent(self, e):
+        it = self.itemAt(e.position().toPoint())
+        self._press = (e.position().toPoint(), self.row(it)) if (it is not None and e.button() == Qt.LeftButton) else None
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
         pos = e.position().toPoint()
-        it = self.itemAt(pos)
-        ind = self.dropIndicatorPosition()
-        if it is None:
-            ins = self.count()
+        if self._drag is None and self._press and e.buttons() & Qt.LeftButton and \
+                abs(pos.y() - self._press[0].y()) >= QApplication.startDragDistance() + 2:
+            self._drag = self._press[1]
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+        if self._drag is not None:
+            s = self._slot_at(pos.y())
+            if pos.y() < 10:
+                self.verticalScrollBar().setValue(self.verticalScrollBar().value() - 8)
+            elif pos.y() > self.viewport().height() - 10:
+                self.verticalScrollBar().setValue(self.verticalScrollBar().value() + 8)
+            if s != self._slot:
+                self._slot = s
+                self.viewport().update()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None:
+            src, ins = self._drag, self._slot_at(e.position().toPoint().y())
+            self._drag = self._slot = self._press = None
+            self.viewport().unsetCursor()
+            self.viewport().update()
+            new_row = ins - (1 if src < ins else 0)
+            n = self.count()
+            if new_row != src:
+                QTimer.singleShot(0, lambda: self.panel.main.move_layer_to(n - 1 - src, n - 1 - new_row))
+            return
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self._drag is None or self._slot is None or not self.count():
+            return
+        if self._slot < self.count():
+            y = self.visualItemRect(self.item(self._slot)).top() - 1
         else:
-            r = self.row(it)
-            rect = self.visualItemRect(it)
-            if ind == QAbstractItemView.AboveItem:
-                ins = r
-            elif ind == QAbstractItemView.BelowItem:
-                ins = r + 1
-            else:
-                ins = r if pos.y() < rect.center().y() else r + 1
-        # leave the list alone (Qt would move the row itself); the document is restacked and the list rebuilt
-        e.setDropAction(Qt.CopyAction)
-        e.accept()
-        new_row = ins - (1 if src < ins else 0)
-        n = self.count()
-        if new_row != src:
-            QTimer.singleShot(0, lambda: self.panel.main.move_layer_to(n - 1 - src, n - 1 - new_row))
-        else:
-            QTimer.singleShot(0, self.panel.refresh)
+            y = self.visualItemRect(self.item(self.count() - 1)).bottom() + 1
+        p = QPainter(self.viewport())
+        p.fillRect(0, y - 2, self.viewport().width(), 4, QColor("#ffcc33"))
+        p.end()
 
     def event(self, e):
         if e.type() == QEvent.ShortcutOverride and self.state() != QAbstractItemView.EditingState and (

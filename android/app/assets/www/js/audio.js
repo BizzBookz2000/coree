@@ -61,39 +61,42 @@ export function hasAudio(doc) {
   return doc.audioClips.some((c) => !c.mute && doc.audioSources[c.src]);
 }
 
-/** Mix every clip into one stereo AudioBuffer `seconds` long (clips past the end are cut), repeated. */
-export async function mix(doc, seconds, repeat = 1) {
+/** Mix every clip into one stereo AudioBuffer `seconds` long. The sound runs straight through while the frames loop;
+ *  clips past the end are cut and clips that loop until the end fill up to it. */
+export async function mix(doc, seconds) {
   await decodeAll(doc);
   const len = Math.max(1, Math.round(seconds * RATE));
-  const off = new OfflineAudioContext(2, len * Math.max(1, repeat), RATE);
-  for (let r = 0; r < Math.max(1, repeat); r++) {
-    const base = r * len / RATE;
-    for (const c of doc.audioClips) {
-      const b = buffers[c.src];
-      if (c.mute || !b || c.start >= seconds) continue;
-      const dur = Math.min(c.out - c.in, seconds - c.start);
-      if (dur <= 0) continue;
-      const s = off.createBufferSource();
-      s.buffer = b;
-      const g = off.createGain();
-      const t0 = base + c.start, t1 = t0 + dur, full = c.out - c.in;
-      const vol = Math.max(0, c.gain ?? 1);
-      // volume envelope: fade in from 0, hold, fade out to 0 (computed on the clip's full length, then cut)
-      const at = (t) => {
-        let e = vol;
-        if (c.fade_in > 0 && t < c.fade_in) e *= t / c.fade_in;
-        if (c.fade_out > 0 && t > full - c.fade_out) e *= Math.max(0, (full - t) / c.fade_out);
-        return e;
-      };
-      g.gain.setValueAtTime(at(0), t0);
-      if (c.fade_in > 0) g.gain.linearRampToValueAtTime(at(Math.min(c.fade_in, dur)), t0 + Math.min(c.fade_in, dur));
-      if (c.fade_out > 0 && full - c.fade_out < dur) {
-        g.gain.setValueAtTime(at(full - c.fade_out), t0 + Math.max(0, full - c.fade_out));
-        g.gain.linearRampToValueAtTime(at(dur), t1);
-      }
-      s.connect(g).connect(off.destination);
-      s.start(t0, c.in, dur);
+  const off = new OfflineAudioContext(2, len, RATE);
+  for (const c of doc.audioClips) {
+    const b = buffers[c.src];
+    if (c.mute || !b || c.start >= seconds) continue;
+    const full = doc.clipLength(c, seconds);
+    const dur = Math.min(full, seconds - c.start);
+    if (dur <= 0) continue;
+    const s = off.createBufferSource();
+    s.buffer = b;
+    if (c.loop) {  // plays in -> out once, then repeats loop point -> out
+      s.loop = true;
+      s.loopStart = c.loop_from == null ? c.in : Math.min(c.loop_from, c.out - 0.02);
+      s.loopEnd = c.out;
     }
+    const g = off.createGain();
+    const t0 = c.start, t1 = t0 + dur;
+    const vol = Math.max(0, c.gain ?? 1);
+    const at = (t) => {
+      let e = vol;
+      if (c.fade_in > 0 && t < c.fade_in) e *= t / c.fade_in;
+      if (c.fade_out > 0 && t > full - c.fade_out) e *= Math.max(0, (full - t) / c.fade_out);
+      return e;
+    };
+    g.gain.setValueAtTime(at(0), t0);
+    if (c.fade_in > 0) g.gain.linearRampToValueAtTime(at(Math.min(c.fade_in, dur)), t0 + Math.min(c.fade_in, dur));
+    if (c.fade_out > 0 && full - c.fade_out < dur) {
+      g.gain.setValueAtTime(at(full - c.fade_out), t0 + Math.max(0, full - c.fade_out));
+      g.gain.linearRampToValueAtTime(at(dur), t1);
+    }
+    s.connect(g).connect(off.destination);
+    if (c.loop) s.start(t0, c.in, dur); else s.start(t0, c.in, Math.min(dur, c.out - c.in));
   }
   return off.startRendering();
 }
@@ -103,9 +106,9 @@ let mixKey = null, mixBuf = null, node = null, startedAt = 0, startedFrom = 0;
 
 export async function preparePreview(doc) {
   if (!hasAudio(doc)) { mixBuf = null; return false; }
-  const key = `${doc.audioVersion}|${doc.totalDuration().toFixed(4)}|${Object.keys(doc.audioSources).join(',')}`;
+  const key = `${doc.audioVersion}|${doc.timelineEnd().toFixed(4)}|${doc.loop}|${Object.keys(doc.audioSources).join(',')}`;
   if (key !== mixKey) {
-    mixBuf = await mix(doc, doc.totalDuration() + 0.25);
+    mixBuf = await mix(doc, doc.timelineEnd() + 0.25);
     mixKey = key;
   }
   return true;
