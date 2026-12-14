@@ -17,7 +17,7 @@ import {
 } from './util.js';
 
 export const APP_NAME = 'CORE E EDITOR';
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 export const COPYRIGHT = '© 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.';
 
 // key, label, icon, hint
@@ -496,6 +496,7 @@ class App {
         this.playBtn,
         tb('step-forward', 'Next frame', () => this.goFrame(this.doc.currentFrame + 1)),
         tb('square-plus', 'New frame', () => this.newFrame()),
+        tb('copy', 'Duplicate frame + layers', () => this.duplicateFrameLayers()),
         tb('trash-2', 'Delete frame', () => this.deleteFrames()),
         tb('chevron-left', 'Move frame left', () => this.moveFrame(-1)),
         tb('chevron-right', 'Move frame right', () => this.moveFrame(1)),

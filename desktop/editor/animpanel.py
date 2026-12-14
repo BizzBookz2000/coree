@@ -82,6 +82,8 @@ class AnimationPanel(QWidget):
         bar.addSpacing(8)
         btn("+ Frame", "New frame: a copy of the current frame. Then move / show / hide / fade layers.",
             self.main.anim_new_frame)
+        btn("Dup + Layers", "Duplicate this frame AND its layers: the new frame gets its own copies to paint on "
+            "or change, without touching this frame (flip-book style)", self.main.anim_duplicate_frame_layers)
         btn("🗑", "Delete selected frame(s)", self.main.anim_delete_frames)
         btn("⇠", "Move frame left", lambda: self.main.anim_move_frame(-1))
         btn("⇢", "Move frame right", lambda: self.main.anim_move_frame(1))
@@ -266,6 +268,7 @@ class AnimationPanel(QWidget):
     def _context(self, pos):
         m = QMenu(self)
         m.addAction("New Frame (copy of this one)", self.main.anim_new_frame)
+        m.addAction("Duplicate Frame + Layers (own copies to paint on)", self.main.anim_duplicate_frame_layers)
         m.addAction("Delete Frame(s)", self.main.anim_delete_frames)
         m.addAction("Set Delay…", lambda: self._delay_chosen(len(DELAYS)))
         m.addAction("Tween…", self.main.anim_tween)

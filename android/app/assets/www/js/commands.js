@@ -695,6 +695,16 @@ Object.assign(App.prototype, {
       : `Frame ${this.doc.currentFrame + 1} added - move, show/hide or fade layers to change it`, 5000);
   },
 
+  duplicateFrameLayers() {
+    this.stopPlay();
+    this.doc.pushUndo();
+    const n = this.doc.duplicateFrameWithLayers();
+    this.selFrames.clear();
+    this.toggleAnimBar(true);
+    this.changed();
+    toast(`Frame ${this.doc.currentFrame + 1} has its own copy of ${n} layer${n === 1 ? '' : 's'} - paint or change it without affecting frame ${this.doc.currentFrame}`, 5000);
+  },
+
   deleteFrames() {
     if (!this.doc.animated) return;
     this.stopPlay();
@@ -810,6 +820,7 @@ Object.assign(App.prototype, {
 
   animMenu() {
     const s = openSheet({ title: 'Animation', body: h('div', { class: 'menugrid' },
+      menuItem('Duplicate frame + layers', 'copy', () => { s.close(); this.duplicateFrameLayers(); }),
       menuItem('Frames from layers', 'layers', () => { s.close(); this.framesFromLayers(); }),
       menuItem('Reverse frames', 'repeat', () => { s.close(); this.reverseFrames(); }),
       menuItem('Same delay for all…', 'list', () => { s.close(); this.allDelays(); }),
@@ -1254,6 +1265,7 @@ Object.assign(App.prototype, {
       ]],
       ['Animation', [
         ['Show animation bar', 'film', () => this.toggleAnimBar(true)], ['New frame', 'square-plus', () => this.newFrame()],
+        ['Duplicate frame + layers', 'copy', () => this.duplicateFrameLayers()],
         ['Play / stop', 'play', () => { this.toggleAnimBar(true); this.togglePlay(); }], ['Tween…', 'step-forward', () => { this.toggleAnimBar(true); this.tween(); }],
         ['Frames from layers', 'layers', () => this.framesFromLayers()], ['Reverse frames', 'repeat', () => this.reverseFrames()],
         ['Same delay for all…', 'list', () => this.allDelays()], ['Export animation / video', 'clapperboard', () => this.showExportAnim()],
@@ -1290,7 +1302,7 @@ Object.assign(App.prototype, {
       '<b>Cut out pieces:</b> Box, Oval, Lasso, Polygon or Magic wand. Then use the buttons on top of the picture: Cut, Copy, Paste, To new layer, Delete. With Move, drag inside the selection to move just that piece.',
       '<b>Backgrounds:</b> Menu → Background: remove it (smart cut-out or plain backgrounds), one-step color, gradients, texture, a photo, a blurred photo, or an empty layer to paint on. Save as PNG to keep it see-through.',
       '<b>Colors:</b> the two swatches at the top. Tap the big one to create a color or type a code. Pick color takes one from the picture. Extract colors builds a palette from the picture. Tap a saved color to reuse it; hold it for more. Holding still with the Brush picks up the color under your finger.',
-      '<b>Animation:</b> the film button. + frame copies the current frame; then move, show/hide or fade layers. Tween fills in the in-between frames. Set delays, tap Play, then Export as GIF, MP4, MOV, WEBM and more.',
+      '<b>Animation:</b> the film button. + frame copies the current frame; then move, show/hide or fade layers. The copy button next to it duplicates the frame AND its layers, so you can paint the new frame separately. Tween fills in the in-between frames. Set delays, tap Play, then Export as GIF, MP4, MOV, WEBM and more.',
       '<b>Saving:</b> the save button. Gallery, Files, or Share. A Project (.pie) keeps your layers and opens on the Windows and Mac versions too. Your work is also kept automatically if you leave the app.',
     ].filter(Boolean).map(g).join('')}</div>`;
     openSheet({ title: 'Quick guide', body: html, buttons: [{ label: 'Got it', kind: 'primary' }] });

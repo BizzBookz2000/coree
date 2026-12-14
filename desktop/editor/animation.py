@@ -99,7 +99,10 @@ def _codec_args(key, quality):
     """ffmpeg output arguments for a video format, using the best encoder this FFmpeg has."""
     enc = encoders()
     crf = int(round(35 - quality * 0.17))  # quality 0..100 -> CRF ~35..18
-    even = ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+    # Standard HD colors (BT.709), labelled in the file so every player shows them right (unlabelled video
+    # converted with the old SD formula looked washed out / off in many players).
+    tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+    even = ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv"] + tags
     h264 = (["-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p"] if "libx264" in enc
             else ["-c:v", "mpeg4", "-q:v", str(max(2, int(round(12 - quality / 10)))), "-pix_fmt", "yuv420p"])
     if key in ("mp4", "m4v"):
@@ -109,10 +112,12 @@ def _codec_args(key, quality):
     if key == "mkv":
         return even + h264
     if key == "avi":
-        return even + ["-c:v", "mjpeg", "-q:v", str(max(2, int(round(12 - quality / 10)))), "-pix_fmt", "yuvj420p"]
+        return ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"] + \
+            ["-c:v", "mjpeg", "-q:v", str(max(2, int(round(12 - quality / 10)))), "-pix_fmt", "yuvj420p"]
     if key == "prores":
         codec = "prores_ks" if "prores_ks" in enc else "prores_aw"
-        return ["-c:v", codec, "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-vendor", "apl0"]
+        return ["-vf", "scale=out_color_matrix=bt709:out_range=tv"] + tags + \
+            ["-c:v", codec, "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-vendor", "apl0"]
     if key == "webm":
         codec = "libvpx-vp9" if "libvpx-vp9" in enc else "libvpx"
         return even + ["-c:v", codec, "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", str(crf + 8),
@@ -150,7 +155,7 @@ def _gif_frame(arr):
     alpha = arr[:, :, 3]
     flat = Image.new("RGB", pil.size, (255, 255, 255))
     flat.paste(pil, mask=pil.getchannel("A"))
-    pal = flat.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
+    pal = flat.quantize(colors=255, method=Image.Quantize.MAXCOVERAGE, dither=Image.Dither.FLOYDSTEINBERG)
     idx = np.asarray(pal).copy()
     idx[alpha < 128] = 255
     out = Image.fromarray(idx, "P")
@@ -314,6 +319,42 @@ def probe_video(path):
     return w, h, fps, secs
 
 
+def _has_filter(name):
+    exe = find_ffmpeg()
+    try:
+        out = subprocess.run([exe, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=20,
+                             **_popen_kwargs()).stdout
+        return (" %s " % name) in out
+    except Exception:
+        return False
+
+
+def _to_srgb_filter(path, w, h):
+    """FFmpeg filter that turns any video into normal screen colors at w x h.
+    Phones record HDR (HLG / HDR10) by default; converting it without this looks grey and washed out ("ashy")."""
+    exe = find_ffmpeg()
+    info = subprocess.run([exe, "-hide_banner", "-i", path], capture_output=True, text=True, timeout=60,
+                          **_popen_kwargs()).stderr
+    m = re.search(r"Stream #.*Video:(.*)", info)
+    line = m.group(1) if m else ""
+    hlg, pq = "arib-std-b67" in line, "smpte2084" in line
+    if (hlg or pq) and _has_filter("zscale"):
+        if hlg:   # HLG is built to map straight onto normal screens
+            conv = "zscale=t=iec61966-2-1:p=bt709:m=gbr:r=pc"
+        else:     # HDR10 needs its brightness range squeezed down
+            conv = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,"
+                    "zscale=t=iec61966-2-1:m=gbr:r=pc")
+        return "%s,format=gbrp,scale=%d:%d" % (conv, w, h)
+    # normal video: use the colour formula the file says it was made with (HD = BT.709)
+    size = re.search(r"(\d{2,5})x(\d{2,5})", line)
+    src_h = int(size.group(2)) if size else h
+    matrix = "bt709" if ("bt709" in line or "bt2020" in line or src_h >= 600) else "bt601"
+    if "bt470bg" in line or "smpte170m" in line:
+        matrix = "bt601"
+    rng = "pc" if ("yuvj" in line or "(pc" in line) else "tv"
+    return "scale=%d:%d:in_color_matrix=%s:in_range=%s" % (w, h, matrix, rng)
+
+
 def read_video_frames(path, fps=10, max_frames=150, max_width=960, start=0.0, progress=None):
     """Decode a video into [(QImage, delay)] at `fps`, scaled to at most max_width."""
     exe = find_ffmpeg()
@@ -326,7 +367,7 @@ def read_video_frames(path, fps=10, max_frames=150, max_width=960, start=0.0, pr
     cmd = [exe, "-hide_banner", "-loglevel", "error"]
     if start > 0:
         cmd += ["-ss", "%.3f" % start]
-    cmd += ["-i", path, "-an", "-vf", "fps=%s,scale=%d:%d" % (fps, w, h), "-frames:v", str(max_frames),
+    cmd += ["-i", path, "-an", "-vf", "fps=%s,%s" % (fps, _to_srgb_filter(path, w, h)), "-frames:v", str(max_frames),
             "-f", "rawvideo", "-pix_fmt", "rgba", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **_popen_kwargs())
     size = w * h * 4

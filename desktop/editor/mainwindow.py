@@ -335,6 +335,7 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("&Animation")
         add(m, "New Frame", self.anim_new_frame, "Ctrl+Alt+F")
+        add(m, "Duplicate Frame + Layers", self.anim_duplicate_frame_layers, "Ctrl+Alt+D")
         add(m, "Delete Selected Frame(s)", self.anim_delete_frames)
         add(m, "Play / Stop", self.anim_panel.toggle_play, "Ctrl+Return")
         add(m, "Previous Frame", lambda: self.anim_panel.go(self.doc.current_frame - 1), ",")
@@ -1425,6 +1426,15 @@ class MainWindow(QMainWindow):
             ("Animation started: frame 1 is how the picture looked; you're now on frame 2. " if first else
              "Frame %d added. " % (self.doc.current_frame + 1)) +
             "Move layers, show/hide them or change their opacity to make this frame different.", 8000)
+
+    def anim_duplicate_frame_layers(self):
+        self._anim_prep()
+        self.doc.push_undo()
+        n = self.doc.duplicate_frame_with_layers()
+        self.on_frame_changed()
+        self.statusBar().showMessage(
+            "Frame %d added with its own copy of %d layer%s - paint or change them without affecting frame %d." %
+            (self.doc.current_frame + 1, n, "" if n == 1 else "s", self.doc.current_frame), 8000)
 
     def anim_delete_frames(self):
         if not self.doc.animated:

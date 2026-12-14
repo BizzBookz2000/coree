@@ -358,6 +358,38 @@ export class Doc {
     this.touch();
   }
 
+  /** New frame after this one that shows its OWN copies of this frame's layers, so it can be painted or changed
+   *  without touching the original frame (flip-book style). A bottom layer showing in every frame is a shared
+   *  background and isn't copied. Returns how many layers were copied. */
+  duplicateFrameWithLayers() {
+    if (!this.frames.length) this.startAnimation();
+    this.capture();
+    const cur = this.frames[this.currentFrame];
+    const bottom = this.layers[0];
+    const stOf = (l) => cur.states[l.uid] || l.state();
+    const shared = !!bottom && this.layers.length > 1 && this.frames.every((f) => (f.states[bottom.uid] || bottom.state()).v);
+    const showing = this.layers.filter((l) => stOf(l).v && stOf(l).o > 0 && !(shared && l === bottom));
+    const added = JSON.parse(JSON.stringify(cur));
+    let top = null;
+    for (const l of showing) {
+      const c = l.clone(true);
+      c.name = `${l.name.split(' (frame ')[0]} (frame ${this.currentFrame + 2})`;
+      c.locked = false;
+      this.layers.splice(this.layers.indexOf(l) + 1, 0, c);
+      const st = { ...stOf(l) };
+      for (const f of this.frames) f.states[c.uid] = { ...(f.states[l.uid] || st), v: false };
+      added.states[c.uid] = { ...st, v: true };
+      added.states[l.uid] = { ...st, v: false };
+      top = c;
+    }
+    this.frames.splice(this.currentFrame + 1, 0, added);
+    this.currentFrame++;
+    this.applyFrame(this.currentFrame);
+    if (top) this.active = this.layers.indexOf(top);
+    this.touch();
+    return showing.length;
+  }
+
   deleteFrames(indices) {
     this.capture();
     const drop = new Set(indices);

@@ -319,6 +319,42 @@ class Document:
         self.apply_frame(self.current_frame)
         self.touch()
 
+    def duplicate_frame_with_layers(self):
+        """New frame after the current one that shows its OWN copies of the layers in this frame, so it can be
+        painted / edited without changing the original frame (flip-book style). A bottom layer that shows in
+        every frame is treated as a shared background and isn't copied. Returns how many layers were copied."""
+        if not self.frames:
+            self.start_animation()
+        self.capture_frame()
+        cur = self.frames[self.current_frame]
+        bottom = self.layers[0] if self.layers else None
+        shared = bottom is not None and len(self.layers) > 1 and all(
+            f["states"].get(bottom.uid, {}).get("v", bottom.visible) for f in self.frames)
+        showing = [l for l in self.layers
+                   if cur["states"].get(l.uid, l.state()).get("v") and cur["states"].get(l.uid, l.state()).get("o", 1) > 0
+                   and not (shared and l is bottom)]
+        new = copy.deepcopy(cur)
+        n = len(self.frames) + 1
+        top = None
+        for l in showing:
+            c = l.clone(new_uid=True)
+            c.name = "%s (frame %d)" % (l.name.split(" (frame ")[0], self.current_frame + 2)
+            c.locked = False
+            self.layers.insert(self.layers.index(l) + 1, c)
+            st = dict(cur["states"].get(l.uid, l.state()))
+            for f in self.frames:  # the copy is hidden in every existing frame
+                f["states"][c.uid] = dict(f["states"].get(l.uid, st), v=False)
+            new["states"][c.uid] = dict(st, v=True)
+            new["states"][l.uid] = dict(st, v=False)  # ...and the original is hidden in the new frame
+            top = c
+        self.frames.insert(self.current_frame + 1, new)
+        self.current_frame += 1
+        self.apply_frame(self.current_frame)
+        if top is not None:
+            self.active = self.layers.index(top)
+        self.touch()
+        return len(showing)
+
     def delete_frames(self, indices):
         self.capture_frame()
         keep = [f for i, f in enumerate(self.frames) if i not in set(indices)]

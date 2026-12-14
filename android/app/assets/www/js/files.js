@@ -53,12 +53,21 @@ export function gifFromFrames(frames, loop = 0) {
   // frames: [{canvas, delay(seconds)}], loop: 0 = forever, N = play N times
   const enc = GIFEncoder();
   frames.forEach(({ canvas, delay }, i) => {
+    // Colors are chosen from the full 16-bit color range (rgb565); see-through pixels get their own
+    // palette slot. (The old rgba4444 mode crushed colors to 16 shades per channel - duller GIFs.)
     const { data, width, height } = getData(canvas);
-    const palette = quantize(data, 256, { format: 'rgba4444', oneBitAlpha: true, clearAlpha: true });
-    const index = applyPalette(data, palette, 'rgba4444');
-    let ti = palette.findIndex((p) => p[3] === 0);
+    const clear = [];
+    for (let p = 3, i = 0; p < data.length; p += 4, i++) if (data[p] < 128) clear.push(i);
+    const palette = quantize(data, clear.length ? 255 : 256, { format: 'rgb565' });
+    const index = applyPalette(data, palette, 'rgb565');
     const opts = { palette, delay: Math.round((delay ?? 0.1) * 1000), dispose: 2 };
-    if (ti >= 0) { opts.transparent = true; opts.transparentIndex = ti; }
+    if (clear.length) {
+      const ti = palette.length;
+      palette.push([0, 0, 0]);
+      for (const i of clear) index[i] = ti;
+      opts.transparent = true;
+      opts.transparentIndex = ti;
+    }
     if (i === 0) opts.repeat = loop === 0 ? 0 : loop === 1 ? -1 : loop - 1;
     enc.writeFrame(index, width, height, opts);
   });
