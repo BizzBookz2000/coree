@@ -69,6 +69,10 @@ export class Doc {
     this.frames = [];          // [{delay: seconds, states: {layerUid: {v,x,y,o}}}]
     this.currentFrame = 0;
     this.loop = 0;             // 0 = loop forever, N = play N times
+    // audio strip: sources are the original sound files, clips place pieces of them in time (seconds)
+    this.audioSources = {};    // sid -> {name, ext, data: Uint8Array}
+    this.audioClips = [];      // [{id, src, start, in, out, gain, fade_in, fade_out, mute}]
+    this.audioVersion = 0;
     this.undoStack = [];
     this.redoStack = [];
     this.version = 0;          // bumps on any visible change
@@ -119,6 +123,7 @@ export class Doc {
     return {
       w: this.width, h: this.height, layers: this.layers.map((l) => l.clone()), active: this.active,
       frames: JSON.parse(JSON.stringify(this.frames)), cf: this.currentFrame, loop: this.loop,
+      clips: JSON.parse(JSON.stringify(this.audioClips)),
     };
   }
 
@@ -130,6 +135,10 @@ export class Doc {
     this.frames = JSON.parse(JSON.stringify(s.frames));
     this.currentFrame = s.cf;
     this.loop = s.loop;
+    if (JSON.stringify(s.clips) !== JSON.stringify(this.audioClips)) {
+      this.audioClips = JSON.parse(JSON.stringify(s.clips));
+      this.audioVersion++;
+    }
     this.touch();
   }
 
@@ -185,6 +194,16 @@ export class Doc {
     this.active = index + 1;
     this.touch();
     return c;
+  }
+
+  moveLayerTo(index, target) {
+    target = Math.max(0, Math.min(target, this.layers.length - 1));
+    if (index < 0 || index >= this.layers.length || index === target) return false;
+    const [l] = this.layers.splice(index, 1);
+    this.layers.splice(target, 0, l);
+    this.active = target;
+    this.touch();
+    return true;
   }
 
   moveLayer(index, delta) {
@@ -400,6 +419,77 @@ export class Doc {
       this.applyFrame(this.currentFrame);
     }
     this.touch();
+  }
+
+  /** Drag and drop: put the frames at `indices` before the frame that was at `dest` (dest = length: the end).
+   *  Returns their new positions. */
+  moveFrames(indices, dest) {
+    const idx = [...new Set(indices)].filter((i) => i >= 0 && i < this.frames.length).sort((a, b) => a - b);
+    if (!idx.length) return [];
+    this.capture();
+    const cur = this.frames[this.currentFrame];
+    const set = new Set(idx);
+    const moving = idx.map((i) => this.frames[i]);
+    const rest = this.frames.filter((_, i) => !set.has(i));
+    const at = Math.max(0, Math.min(dest - idx.filter((i) => i < dest).length, rest.length));
+    const next = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+    if (next.every((f, i) => f === this.frames[i])) return idx;
+    this.frames = next;
+    this.currentFrame = next.indexOf(cur);
+    this.applyFrame(this.currentFrame);
+    this.touch();
+    return moving.map((_, k) => at + k);
+  }
+
+  frameStarts() {
+    const out = [];
+    let t = 0;
+    for (const f of this.frames) { out.push(t); t += Math.max(0, f.delay); }
+    out.push(t);
+    return out;
+  }
+
+  frameAtTime(t) {
+    const s = this.frameStarts();
+    for (let i = 0; i < this.frames.length; i++) if (t < s[i + 1]) return i;
+    return Math.max(0, this.frames.length - 1);
+  }
+
+  // ------------------------------------------------------------ audio strip (caller pushes undo first)
+  audioChanged() { this.audioVersion++; this.dirty = true; }
+
+  addAudioSource(name, ext, data) {
+    const sid = Math.random().toString(16).slice(2, 14).padEnd(12, '0');
+    this.audioSources[sid] = { name, ext: (ext || '').toLowerCase(), data };
+    return sid;
+  }
+
+  addAudioClip(sid, length, start = 0, srcIn = 0) {
+    const c = { id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), src: sid, start: Math.max(0, start), in: Math.max(0, srcIn),
+      out: Math.max(0, srcIn) + Math.max(0.01, length), gain: 1, fade_in: 0, fade_out: 0, mute: false };
+    this.audioClips.push(c);
+    this.audioChanged();
+    return c;
+  }
+
+  splitAudioClip(c, t) {
+    const len = c.out - c.in, cut = t - c.start;
+    if (cut <= 0.02 || cut >= len - 0.02) return null;
+    const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: c.in + cut, fade_in: 0,
+      fade_out: Math.min(c.fade_out, len - cut) };
+    c.out = c.in + cut;
+    c.fade_out = 0;
+    c.fade_in = Math.min(c.fade_in, cut);
+    this.audioClips.splice(this.audioClips.indexOf(c) + 1, 0, right);
+    this.audioChanged();
+    return right;
+  }
+
+  audioEnd() { return this.audioClips.reduce((m, c) => Math.max(m, c.start + c.out - c.in), 0); }
+
+  usedAudioSources() {
+    const used = new Set(this.audioClips.map((c) => c.src));
+    return Object.fromEntries(Object.entries(this.audioSources).filter(([k]) => used.has(k)));
   }
 
   moveFrame(i, delta) {

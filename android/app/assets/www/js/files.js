@@ -186,6 +186,15 @@ export async function writeProject(doc) {
     });
   }
   if (doc.animated) meta.animation = { frames: doc.frames, current: doc.currentFrame, loop: doc.loop };
+  if (doc.audioClips.length) {
+    const sources = [];
+    for (const [sid, src] of Object.entries(doc.usedAudioSources())) {
+      const file = `audio/${sid}${src.ext || '.bin'}`;
+      files[file] = [src.data, { level: 0 }];
+      sources.push({ id: sid, name: src.name, file, ext: src.ext });
+    }
+    meta.audio = { sources, clips: doc.audioClips };
+  }
   const prev = doc.composite(null, Math.min(1, 512 / Math.max(doc.width, doc.height)));
   files['preview.png'] = [new Uint8Array(await (await canvasToBlob(prev)).arrayBuffer()), { level: 0 }];
   files['project.json'] = strToU8(JSON.stringify(meta, null, 1));
@@ -218,6 +227,17 @@ export async function readProject(bytes) {
     doc.loop = +a.loop || 0;
     doc.currentFrame = Math.max(0, Math.min(+a.current || 0, doc.frames.length - 1));
     doc.applyFrame(doc.currentFrame);
+  }
+  const au = meta.audio;
+  if (au) {
+    for (const src of au.sources || []) {
+      if (z[src.file]) doc.audioSources[src.id] = { name: src.name || 'sound', ext: src.ext || ('.' + src.file.split('.').pop()), data: z[src.file] };
+    }
+    for (const c of au.clips || []) {
+      if (!doc.audioSources[c.src]) continue;
+      doc.audioClips.push({ id: c.id || Math.random().toString(16).slice(2, 12), src: c.src, start: +c.start || 0, in: +c.in || 0,
+        out: +c.out || 0, gain: c.gain ?? 1, fade_in: +c.fade_in || 0, fade_out: +c.fade_out || 0, mute: !!c.mute });
+    }
   }
   doc.dirty = false;
   return doc;
@@ -331,10 +351,12 @@ export async function readVideoFrames(video, { fps = 10, maxFrames = 150, maxWid
 // ------------------------------------------------------------------ autosave + stored fonts (IndexedDB)
 function idb() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('core-e-editor', 1);
+    const r = indexedDB.open('core-e-editor', 2);
     r.onupgradeneeded = () => {
-      r.result.createObjectStore('kv');
-      r.result.createObjectStore('fonts');
+      const names = r.result.objectStoreNames;
+      if (!names.contains('kv')) r.result.createObjectStore('kv');
+      if (!names.contains('fonts')) r.result.createObjectStore('fonts');
+      if (!names.contains('projects')) r.result.createObjectStore('projects');
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -356,6 +378,19 @@ export const kvGet = (k) => tx('kv', 'readonly', (s) => s.get(k)).catch(() => nu
 export const kvDel = (k) => tx('kv', 'readwrite', (s) => s.delete(k)).catch(() => {});
 export const fontsAll = () => tx('fonts', 'readonly', (s) => s.getAll()).catch(() => []);
 export const fontPut = (name, bytes) => tx('fonts', 'readwrite', (s) => s.put({ name, bytes }, name)).catch(() => {});
+
+// ------------------------------------------------------------------ project library: an editable copy of every export
+/** Keep an editable project in the app, named after the file that was exported. Same name replaces. */
+export async function libPut(name, bytes, preview) {
+  const id = name.toLowerCase();
+  return tx('projects', 'readwrite', (s) => s.put({ id, name, bytes, preview, time: Date.now() }, id));
+}
+export async function libList() {
+  const all = (await tx('projects', 'readonly', (s) => s.getAll()).catch(() => [])) || [];
+  return all.sort((a, b) => b.time - a.time);
+}
+export const libGet = (id) => tx('projects', 'readonly', (s) => s.get(id)).catch(() => null);
+export const libDel = (id) => tx('projects', 'readwrite', (s) => s.delete(id)).catch(() => {});
 
 // ------------------------------------------------------------------ delivering files (Gallery / Files / Share)
 const pending = {};

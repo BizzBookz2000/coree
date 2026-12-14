@@ -87,6 +87,10 @@ class Document:
         self.current_frame = 0
         self.loop = 0             # 0 = loop forever, N = play N times
         self.content_version = 0  # changes when pixels or frames change (not when just switching frames)
+        # ---- audio strip: sources hold the original sound files (never change), clips place pieces of them in time
+        self.audio_sources = {}   # sid -> {"name": str, "ext": ".mp3", "data": bytes}
+        self.audio_clips = []     # [{"id","src","start","in","out","gain","fade_in","fade_out","mute"}] (seconds)
+        self.audio_version = 0
         if background is None:
             self.layers.append(Layer("Layer 1", blank_image(width, height)))
             self._counter = 2
@@ -114,12 +118,15 @@ class Document:
     # ---- undo / redo ----
     def _snapshot(self):
         return (self.width, self.height, [l.clone() for l in self.layers], self.active,
-                copy.deepcopy(self.frames), self.current_frame, self.loop)
+                copy.deepcopy(self.frames), self.current_frame, self.loop, copy.deepcopy(self.audio_clips))
 
     def _restore(self, snap):
-        self.width, self.height, layers, self.active, frames, self.current_frame, self.loop = snap
+        self.width, self.height, layers, self.active, frames, self.current_frame, self.loop, clips = snap
         self.layers = [l.clone() for l in layers]
         self.frames = copy.deepcopy(frames)
+        if clips != self.audio_clips:
+            self.audio_clips = copy.deepcopy(clips)
+            self.audio_version += 1
         self.touch()
 
     def push_undo(self):
@@ -174,6 +181,17 @@ class Document:
         self.layers.insert(index + 1, c)
         self.active = index + 1
         self.touch()
+
+    def move_layer_to(self, index, target):
+        """Move layer `index` so it ends up at position `target` (0 = bottom)."""
+        target = max(0, min(target, len(self.layers) - 1))
+        if 0 <= index < len(self.layers) and index != target:
+            l = self.layers.pop(index)
+            self.layers.insert(target, l)
+            self.active = target
+            self.touch()
+            return True
+        return False
 
     def move_layer(self, index, delta):
         j = index + delta
@@ -374,6 +392,86 @@ class Document:
             self.current_frame = j
             self.apply_frame(j)
             self.touch()
+
+    def move_frames(self, indices, dest):
+        """Drag-and-drop: move the frames at `indices` so they sit before the frame that was at `dest`
+        (dest == len(frames) puts them at the end). Returns the new positions of the moved frames."""
+        idx = sorted(set(i for i in indices if 0 <= i < len(self.frames)))
+        if not idx:
+            return []
+        self.capture_frame()
+        cur = self.frames[self.current_frame]
+        moving = [self.frames[i] for i in idx]
+        rest = [f for i, f in enumerate(self.frames) if i not in set(idx)]
+        at = max(0, min(dest - sum(1 for i in idx if i < dest), len(rest)))
+        new = rest[:at] + moving + rest[at:]
+        if all(a is b for a, b in zip(new, self.frames)):
+            return idx
+        self.frames = new
+        self.current_frame = next(i for i, f in enumerate(new) if f is cur)
+        self.apply_frame(self.current_frame)
+        self.touch()
+        return list(range(at, at + len(moving)))
+
+    def frame_starts(self):
+        """Start time (seconds) of every frame, plus the end time as the last entry."""
+        out, t = [], 0.0
+        for f in self.frames:
+            out.append(t)
+            t += max(f["delay"], 0.0)
+        out.append(t)
+        return out
+
+    def frame_at_time(self, t):
+        starts = self.frame_starts()
+        for i in range(len(self.frames)):
+            if t < starts[i + 1]:
+                return i
+        return max(0, len(self.frames) - 1)
+
+    # ---- audio
+    def audio_changed(self):
+        self.audio_version += 1
+        self.dirty = True
+
+    def add_audio_source(self, name, ext, data):
+        import uuid
+        sid = uuid.uuid4().hex[:12]
+        self.audio_sources[sid] = {"name": name, "ext": ext.lower(), "data": data}
+        return sid
+
+    def add_audio_clip(self, sid, length, start=0.0, src_in=0.0):
+        import uuid
+        c = {"id": uuid.uuid4().hex[:10], "src": sid, "start": max(0.0, start), "in": max(0.0, src_in),
+             "out": max(0.0, src_in) + max(0.01, length), "gain": 1.0, "fade_in": 0.0, "fade_out": 0.0,
+             "mute": False}
+        self.audio_clips.append(c)
+        self.audio_changed()
+        return c
+
+    def split_audio_clip(self, clip, t):
+        """Split `clip` at timeline time t. Returns the new right-hand clip, or None if t isn't inside it."""
+        import uuid
+        length = clip["out"] - clip["in"]
+        cut = t - clip["start"]
+        if cut <= 0.02 or cut >= length - 0.02:
+            return None
+        right = dict(clip, id=uuid.uuid4().hex[:10], start=t, **{"in": clip["in"] + cut})
+        right["fade_in"] = 0.0
+        right["fade_out"] = min(clip["fade_out"], length - cut)
+        clip["out"] = clip["in"] + cut
+        clip["fade_out"] = 0.0
+        clip["fade_in"] = min(clip["fade_in"], cut)
+        self.audio_clips.insert(self.audio_clips.index(clip) + 1, right)
+        self.audio_changed()
+        return right
+
+    def audio_end(self):
+        return max([c["start"] + c["out"] - c["in"] for c in self.audio_clips] or [0.0])
+
+    def used_audio_sources(self):
+        used = {c["src"] for c in self.audio_clips}
+        return {k: v for k, v in self.audio_sources.items() if k in used}
 
     def reverse_frames(self, indices=None):
         self.capture_frame()

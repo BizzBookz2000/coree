@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QColorDialog, QInputDialog, QApplication, QWidget, QSizePolicy, QPushButton, QProgressDialog,
 )
 
-from . import APP_NAME, APP_VERSION, COPYRIGHT, imageops, animation
+from . import APP_NAME, APP_VERSION, COPYRIGHT, imageops, animation, audio
 from . import selection as sel
 from .animpanel import AnimationPanel, TweenDialog, ExportAnimationDialog, OpenVideoDialog
 from .canvas import Canvas
@@ -225,7 +225,17 @@ class MainWindow(QMainWindow):
         add(m, "Export Animation / Video (GIF, MP4, MOV…)…", self.export_animation, "Ctrl+Shift+E")
         add(m, "Export a Copy As…", self.export_image, "Ctrl+Alt+E")
         add(m, "Export Active Layer As…", self.export_layer)
-        add(m, "Save Project (.pie, keeps layers)", lambda: self.save_project(True))
+        add(m, "Save Project (.pie, keeps layers, frames and sound)", lambda: self.save_project(True))
+        self.sidecar_action = QAction("Also Save Editable Project (.pie) With Every Export", self)
+        self.sidecar_action.setCheckable(True)
+        self.sidecar_action.setChecked(self.settings.value("sidecar_projects", "true") == "true")
+        self.sidecar_action.setStatusTip("When you save a JPG / PNG / GIF / MP4 / MOV…, a .pie project with the same "
+                                         "name is saved next to it so you can come back and change things")
+        self.sidecar_action.toggled.connect(lambda on: self.settings.setValue("sidecar_projects", "true" if on else "false"))
+        m.addAction(self.sidecar_action)
+        m.addSeparator()
+        self.recent_menu = m.addMenu("Open Recent")
+        self.recent_menu.aboutToShow.connect(self._fill_recent)
         m.addSeparator()
         quit_action = add(m, "Exit", self.close, "Ctrl+Q")
         quit_action.setMenuRole(QAction.QuitRole)  # on Mac this becomes "Quit CORE E EDITOR" in the app menu
@@ -337,7 +347,7 @@ class MainWindow(QMainWindow):
         add(m, "New Frame", self.anim_new_frame, "Ctrl+Alt+F")
         add(m, "Duplicate Frame + Layers", self.anim_duplicate_frame_layers, "Ctrl+Alt+D")
         add(m, "Delete Selected Frame(s)", self.anim_delete_frames)
-        add(m, "Play / Stop", self.anim_panel.toggle_play, "Ctrl+Return")
+        add(m, "Play / Pause", self.anim_panel.toggle_play, "Ctrl+Return")
         add(m, "Previous Frame", lambda: self.anim_panel.go(self.doc.current_frame - 1), ",")
         add(m, "Next Frame", lambda: self.anim_panel.go(self.doc.current_frame + 1), ".")
         m.addSeparator()
@@ -345,6 +355,12 @@ class MainWindow(QMainWindow):
         add(m, "Reverse Frames", self.anim_reverse)
         add(m, "Make Frames from Layers", self.anim_frames_from_layers)
         add(m, "Set Delay for All Frames…", self.anim_all_delays)
+        m.addSeparator()
+        add(m, "Add Audio…", self.anim_panel.add_audio, None, "Add a sound file to the audio strip at the playhead")
+        add(m, "Split Audio at Playhead", self.anim_panel.audio_split)
+        add(m, "Fade Audio In", lambda: self.anim_panel.audio_fade("in"))
+        add(m, "Fade Audio Out", lambda: self.anim_panel.audio_fade("out"))
+        add(m, "Audio Clip Volume…", self.anim_panel.audio_volume_dialog)
         m.addSeparator()
         add(m, "Export Animation / Video…", self.export_animation, "Ctrl+Shift+E")
         add(m, "Open Video as Frames…", self.open_video)
@@ -481,6 +497,15 @@ class MainWindow(QMainWindow):
         self.doc.push_undo()
         self.doc.duplicate_layer(self.doc.active)
         self.commit()
+
+    def move_layer_to(self, index, target):
+        self.doc.push_undo()
+        if self.doc.move_layer_to(index, target):
+            self.commit("Layer moved %s" % ("to the top" if target == len(self.doc.layers) - 1 else
+                                            "to the bottom" if target == 0 else "to position %d" % (target + 1)))
+        else:
+            self.doc.undo_stack.pop()
+            self.layers_panel.refresh()
 
     def move_layer(self, delta):
         self.doc.push_undo()
@@ -1072,6 +1097,19 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self.settings.setValue("last_dir", os.path.dirname(path))
+        if not path.lower().endswith(PROJECT_EXT):
+            side = self._sidecar_for(path)
+            if side:
+                r = QMessageBox.question(
+                    self, "Editable project found",
+                    "There's an editable project saved with this file:\n%s\n\nOpen the project instead (layers, "
+                    "frames and sound you can still change)?" % os.path.basename(side),
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+                if r == QMessageBox.Cancel:
+                    return
+                if r == QMessageBox.Yes:
+                    path = side
+        self._add_recent(path)
         if path.lower().endswith(PROJECT_EXT):
             try:
                 doc = self.load_project(path)
@@ -1151,9 +1189,20 @@ class MainWindow(QMainWindow):
             return
         prog.close()
         doc = self._doc_from_frames(frames, os.path.splitext(os.path.basename(path))[0])
+        snd = self.busy(audio.extract_from_video, path, v.get("start", 0.0), doc.total_duration())
+        if snd:
+            try:
+                sid = doc.add_audio_source(os.path.splitext(os.path.basename(path))[0] + " (sound).m4a", ".m4a", snd)
+                doc.add_audio_clip(sid, min(audio.duration_of(doc, sid), doc.total_duration()))
+            except Exception:
+                doc.audio_sources.clear()
+                doc.audio_clips.clear()
+        doc.dirty = False
         self.set_document(doc)
+        self._add_recent(path)
         self.settings.setValue("last_dir", os.path.dirname(path))
-        self.statusBar().showMessage("Opened %d video frames - edit them, then Export Animation / Video" % len(frames), 8000)
+        self.statusBar().showMessage("Opened %d video frames%s - edit them, then Export Animation / Video" % (
+            len(frames), " and its sound" if doc.audio_clips else ""), 8000)
 
     def add_image_layer(self, img, name):
         self.doc.push_undo()
@@ -1232,7 +1281,8 @@ class MainWindow(QMainWindow):
         box = QMessageBox(QMessageBox.Information, "Saving as %s" % os.path.splitext(path)[1].upper().lstrip("."),
                           "Image files like PNG, JPG and GIF save one flat picture.\n\n"
                           "Your layers stay open here. To keep them editable after you close the app, "
-                          "also use File > Save Project (.pie).", QMessageBox.Ok, self)
+                          "also use File > Save Project (.pie). (With 'Also Save Editable Project With Every Export' on in the "
+                          "File menu, a .pie is saved next to every export automatically.)", QMessageBox.Ok, self)
         cb = _CB("Don't show this again")
         box.setCheckBox(cb)
         box.exec()
@@ -1271,6 +1321,7 @@ class MainWindow(QMainWindow):
             return False
         self._warn_flatten(path)
         if self._write_image(self.doc.composite(), path, self._quality_for(path, ask=False)):
+            self._sidecar_note(path)
             self.doc.dirty = False
             self.update_title()
             return True
@@ -1312,6 +1363,7 @@ class MainWindow(QMainWindow):
             return False
         self._warn_flatten(path)
         if self._write_image(self.doc.composite(), path, q):
+            self._sidecar_note(path)
             self.doc.path = path
             self.doc.dirty = False
             self.update_title()
@@ -1325,7 +1377,14 @@ class MainWindow(QMainWindow):
         if path:
             q = self._quality_for(path, ask=True)
             if q is not None:
-                self._write_image(self.doc.composite(), path, q)
+                if self._write_image(self.doc.composite(), path, q):
+                    self._sidecar_note(path)
+
+    def _sidecar_note(self, path):
+        side = self._save_sidecar(path)
+        if side:
+            self.statusBar().showMessage("Saved %s  ·  editable project saved next to it: %s" % (
+                os.path.basename(path), os.path.basename(side)), 8000)
 
     def export_layer(self):
         l = self.doc.active_layer
@@ -1348,7 +1407,7 @@ class MainWindow(QMainWindow):
         return bytes(ba)
 
     def save_project(self, save_as=False):
-        path = self.doc.path
+        path = self.doc.path if (self.doc.path or "").lower().endswith(PROJECT_EXT) else None
         if save_as or not path:
             base = os.path.splitext(os.path.basename(self.doc.path))[0] if self.doc.path else "untitled"
             path, _ = QFileDialog.getSaveFileName(self, "Save project", os.path.join(self.settings.value("last_dir", ""), base + PROJECT_EXT),
@@ -1358,31 +1417,47 @@ class MainWindow(QMainWindow):
             if not path.lower().endswith(PROJECT_EXT):
                 path += PROJECT_EXT
         self.anim_panel.stop()
-        meta = {"app": APP_NAME, "version": 2, "width": self.doc.width, "height": self.doc.height,
-                "active": self.doc.active, "layers": []}
         try:
-            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-                for i, l in enumerate(self.doc.layers):
-                    name = "layer_%03d.png" % i
-                    z.writestr(name, self._png_bytes(l.image))
-                    meta["layers"].append({"file": name, "name": l.name, "x": l.x, "y": l.y, "visible": l.visible,
-                                           "opacity": l.opacity, "blend": l.blend, "locked": l.locked, "text": l.text,
-                                           "uid": l.uid})
-                if self.doc.animated:
-                    self.doc.capture_frame()
-                    meta["animation"] = {"frames": self.doc.frames, "current": self.doc.current_frame,
-                                         "loop": self.doc.loop}
-                z.writestr("project.json", json.dumps(meta, indent=1))
-                z.writestr("preview.png", self._png_bytes(self.doc.composite()))
+            self.busy(self._write_project, path)
         except Exception as e:
             QMessageBox.warning(self, "Save", "Could not save project:\n%s" % e)
             return False
         self.doc.path = path
         self.doc.dirty = False
         self.settings.setValue("last_dir", os.path.dirname(path))
+        self._add_recent(path)
         self.update_title()
         self.statusBar().showMessage("Saved " + path, 4000)
         return True
+
+    def _write_project(self, path, sidecar_for=None):
+        """Everything needed to keep editing: layers, text, frames, delays, loop and the audio strip."""
+        doc = self.doc
+        meta = {"app": APP_NAME, "version": 2, "app_version": APP_VERSION, "width": doc.width, "height": doc.height,
+                "active": doc.active, "layers": []}
+        if sidecar_for:
+            meta["sidecar_for"] = sidecar_for
+        tmp = path + ".saving"
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for i, l in enumerate(doc.layers):
+                name = "layer_%03d.png" % i
+                z.writestr(name, self._png_bytes(l.image))
+                meta["layers"].append({"file": name, "name": l.name, "x": l.x, "y": l.y, "visible": l.visible,
+                                       "opacity": l.opacity, "blend": l.blend, "locked": l.locked, "text": l.text,
+                                       "uid": l.uid})
+            if doc.animated:
+                doc.capture_frame()
+                meta["animation"] = {"frames": doc.frames, "current": doc.current_frame, "loop": doc.loop}
+            if doc.audio_clips:
+                srcs = []
+                for sid, src in doc.used_audio_sources().items():
+                    fname = "audio/%s%s" % (sid, src["ext"] or ".bin")
+                    z.writestr(fname, src["data"], compress_type=zipfile.ZIP_STORED)
+                    srcs.append({"id": sid, "name": src["name"], "file": fname, "ext": src["ext"]})
+                meta["audio"] = {"sources": srcs, "clips": doc.audio_clips}
+            z.writestr("project.json", json.dumps(meta, indent=1))
+            z.writestr("preview.png", self._png_bytes(doc.composite()))
+        os.replace(tmp, path)
 
     @staticmethod
     def load_project(path):
@@ -1406,8 +1481,89 @@ class MainWindow(QMainWindow):
                 doc.loop = int(anim.get("loop", 0))
                 doc.current_frame = max(0, min(int(anim.get("current", 0)), len(doc.frames) - 1))
                 doc.apply_frame(doc.current_frame)
+            au = meta.get("audio")
+            if au:
+                names = set(z.namelist())
+                for src in au.get("sources", []):
+                    if src.get("file") in names:
+                        doc.audio_sources[src["id"]] = {"name": src.get("name", "sound"),
+                                                        "ext": src.get("ext") or os.path.splitext(src["file"])[1],
+                                                        "data": z.read(src["file"])}
+                for c in au.get("clips", []):
+                    if c.get("src") in doc.audio_sources:
+                        doc.audio_clips.append({"id": c.get("id") or os.urandom(5).hex(), "src": c["src"],
+                                                "start": float(c.get("start", 0)), "in": float(c.get("in", 0)),
+                                                "out": float(c.get("out", 0)), "gain": float(c.get("gain", 1)),
+                                                "fade_in": float(c.get("fade_in", 0)),
+                                                "fade_out": float(c.get("fade_out", 0)), "mute": bool(c.get("mute"))})
         doc.path = path
         return doc
+
+    # ---- editable project saved next to exports, and Open Recent
+    @staticmethod
+    def _sidecar_candidates(export_path):
+        base = os.path.splitext(export_path)[0]
+        return [base + PROJECT_EXT, base + " (project)" + PROJECT_EXT]
+
+    @staticmethod
+    def _sidecar_owner(pie):
+        try:
+            with zipfile.ZipFile(pie) as z:
+                return json.loads(z.read("project.json")).get("sidecar_for")
+        except Exception:
+            return None
+
+    def _sidecar_for(self, path):
+        """The .pie saved alongside an exported file, if there is one."""
+        name = os.path.basename(path)
+        for c in self._sidecar_candidates(path):
+            if os.path.isfile(c) and self._sidecar_owner(c) == name:
+                return c
+        return None
+
+    def _save_sidecar(self, export_path):
+        """After an export, keep an editable project next to it (File menu setting). Returns the .pie path."""
+        if not self.sidecar_action.isChecked() or export_path.lower().endswith(PROJECT_EXT):
+            return None
+        name = os.path.basename(export_path)
+        target = None
+        for c in self._sidecar_candidates(export_path):
+            if not os.path.exists(c) or os.path.abspath(c) == os.path.abspath(self.doc.path or "") \
+                    or self._sidecar_owner(c) == name:
+                target = c
+                break
+        if not target:
+            return None
+        try:
+            self.busy(self._write_project, target, name)
+        except Exception as e:
+            self.statusBar().showMessage("Couldn't save the editable project next to it: %s" % e, 6000)
+            return None
+        self._add_recent(target)
+        return target
+
+    def _add_recent(self, path):
+        lst = [p for p in (self.settings.value("recent_files", []) or []) if p and p != path]
+        if isinstance(lst, str):
+            lst = [lst]
+        self.settings.setValue("recent_files", [path] + lst[:11])
+
+    def _fill_recent(self):
+        m = self.recent_menu
+        m.clear()
+        lst = self.settings.value("recent_files", []) or []
+        if isinstance(lst, str):
+            lst = [lst]
+        lst = [p for p in lst if os.path.exists(p)]
+        if not lst:
+            a = m.addAction("(nothing yet)")
+            a.setEnabled(False)
+            return
+        for p in lst:
+            tag = "  [project]" if p.lower().endswith(PROJECT_EXT) else ""
+            m.addAction(os.path.basename(p) + tag, lambda checked=False, p=p: self.open_file(p)).setStatusTip(p)
+        m.addSeparator()
+        m.addAction("Clear List", lambda: self.settings.setValue("recent_files", []))
 
     # ================================================================ animation
     def _anim_prep(self):
@@ -1542,9 +1698,15 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
             return not prog.wasCanceled()
         QApplication.setOverrideCursor(Qt.WaitCursor)
+        wav = None
         try:
+            if o.get("sound") and animation.FORMAT_BY_KEY[o["key"]][3] == "video" and self.doc.animated \
+                    and audio.has_audio(self.doc):
+                one_pass = animation.video_seconds(frames, o["fps"], 1)
+                wav = audio.mix_to_wav(self.doc, one_pass, repeat=max(1, o["repeat"]))
             animation.export_animation(frames, path, o["key"], loop=o["loop"], fps=o["fps"], repeat=o["repeat"],
-                                       background=o["background"], quality=o["quality"], progress=progress)
+                                       background=o["background"], quality=o["quality"], progress=progress,
+                                       audio_wav=wav)
         except InterruptedError:
             self.statusBar().showMessage("Export cancelled", 4000)
             return False
@@ -1554,9 +1716,19 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
             prog.close()
+            if wav:
+                try:
+                    os.remove(wav)
+                except OSError:
+                    pass
         kind = animation.FORMAT_BY_KEY[o["key"]][3]
         what = "%d frames" % len(frames) if self.doc.animated else "a still image"
-        self.statusBar().showMessage("Exported %s (%s)%s" % (path, what, " - folder of images" if kind == "sequence" else ""), 8000)
+        if wav:
+            what += " + sound"
+        side = self._save_sidecar(path)
+        self.statusBar().showMessage("Exported %s (%s)%s%s" % (
+            path, what, " - folder of images" if kind == "sequence" else "",
+            "  ·  editable project: %s" % os.path.basename(side) if side else ""), 10000)
         return True
 
     def export_animation(self, preset_key=None, path=None):
@@ -1591,8 +1763,14 @@ class MainWindow(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        snd = [u.toLocalFile() for u in e.mimeData().urls()
+               if os.path.splitext(u.toLocalFile())[1].lower() in audio.AUDIO_EXTS - animation.VIDEO_EXTS]
+        if snd:
+            self.anim_panel.add_audio_files(snd, self.anim_panel.playhead if self.doc.audio_clips else 0.0)
         for url in e.mimeData().urls():
             f = url.toLocalFile()
+            if f in snd:
+                continue
             if f.lower().endswith(PROJECT_EXT) or os.path.splitext(f)[1].lower() in animation.VIDEO_EXTS:
                 self.open_file(f)
             elif f:
@@ -1603,6 +1781,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         self.anim_panel.stop()
         if self.maybe_save():
+            self.anim_panel.preview.close()
             self.settings.setValue("brush_size", self.brush_size)
             self.settings.setValue("tolerance", self.tolerance)
             self.settings.setValue("geometry", self.saveGeometry())
@@ -1623,7 +1802,8 @@ class MainWindow(QMainWindow):
                     .replace("Alt subtracts", "Option subtracts").replace("Ctrl+Return", "Cmd+Return"))
         QMessageBox.information(self, "Quick Guide", text)
 
-    HELP_TEXT = """<b>Layers</b>: + adds, 🗑 deletes, ▲▼ reorder, tick box shows/hides, double-click renames.<br>
+    HELP_TEXT = """<b>Layers</b>: + adds, 🗑 deletes, ▲▼ or drag to reorder, tick box shows/hides, double-click renames.
+With the layer list selected: Delete removes, Ctrl+↑/↓ moves.<br>
 <b>Move images</b>: Move tool (V) and drag. Ctrl+click selects the layer under the mouse. Arrow keys nudge.<br>
 <b>Text</b>: Text tool (T), click on the image. Click existing text to edit it.<br>
 <b>Crop</b>: Crop tool (C), drag a box, press Enter. Pick a ratio in the top bar.<br>
@@ -1632,6 +1812,13 @@ Ctrl+X cut, Ctrl+C copy, Ctrl+V paste as a new layer, Ctrl+Shift+J cut to new la
 drag inside a selection with Move (V) to move just that piece. Ctrl+D deselects.<br>
 <b>Animation</b>: Animation panel at the bottom. + Frame copies the current frame - then move, show/hide or fade layers.
 Tween adds in-between frames. Set each frame's delay, press Play. Frames from Layers makes a flip-book.
+Drag frames along the strip to reorder them. With the strip selected: Space play / pause, arrows step, Ctrl+arrows move,
+Delete removes, Enter or double-click sets the delay.<br>
+<b>Sound</b>: Add Audio… (or drop a sound file) puts it on the audio strip under the frames. Drag clips to move them
+(they snap to frames), drag the ends to trim, S splits at the red playhead, Fade In / Fade Out (drag the white squares),
+Volume slider or arrow keys. The sound plays with the animation and goes into MP4 / MOV / MKV / WEBM / AVI exports.<br>
+<b>Keep it editable</b>: every export also saves a .pie project next to it (File menu option). Opening the exported file
+offers to open the project instead. File &gt; Open Recent lists both.
 Export as animated GIF / WEBP / PNG, or as MP4, MOV, M4V, MKV, AVI, WEBM movies. Open animated GIFs or videos to edit them.<br>
 <b>Extract background</b>: Background &gt; Remove Background. For plain backgrounds use the Magic Eraser (Y).<br>
 <b>Transparent background</b>: remove/hide the background, then File &gt; Save As PNG, GIF, TIFF or WEBP.<br>

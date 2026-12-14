@@ -43,6 +43,7 @@ def key_for_extension(ext):
 # ----------------------------------------------------------------------------- ffmpeg
 _FFMPEG = None
 _ENCODERS = None
+_AENCODERS = None
 
 
 def find_ffmpeg():
@@ -78,10 +79,11 @@ def _popen_kwargs():
 
 
 def encoders():
-    global _ENCODERS
+    global _ENCODERS, _AENCODERS
     if _ENCODERS is None:
         exe = find_ffmpeg()
         _ENCODERS = set()
+        _AENCODERS = set()
         if exe:
             try:
                 out = subprocess.run([exe, "-hide_banner", "-encoders"], capture_output=True, text=True,
@@ -90,6 +92,8 @@ def encoders():
                     parts = line.split()
                     if len(parts) >= 2 and parts[0].startswith("V"):
                         _ENCODERS.add(parts[1])
+                    elif len(parts) >= 2 and parts[0].startswith("A"):
+                        _AENCODERS.add(parts[1])
             except Exception:
                 pass
     return _ENCODERS
@@ -123,6 +127,32 @@ def _codec_args(key, quality):
         return even + ["-c:v", codec, "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", str(crf + 8),
                        "-auto-alt-ref", "0", "-row-mt", "1"]
     raise ValueError("Unknown video format " + key)
+
+
+def audio_encoders():
+    encoders()
+    return _AENCODERS or set()
+
+
+def _audio_args(key):
+    """ffmpeg arguments for the sound track of a video format."""
+    aenc = audio_encoders()
+    if key == "webm":
+        return ["-c:a", "libopus", "-b:a", "160k"] if "libopus" in aenc else ["-c:a", "libvorbis", "-q:a", "5"]
+    if key in ("avi", "prores"):
+        return ["-c:a", "pcm_s16le"]
+    return ["-c:a", "aac", "-b:a", "192k"]
+
+
+def video_seconds(frames, fps, repeat=1):
+    """Exact length of the exported video (frames are rounded to whole video frames)."""
+    t, prev, n = 0.0, 0, 0
+    for _, d in frames:
+        t += max(d, 0.0)
+        end = max(prev + 1, int(round(t * fps)))
+        n += end - prev
+        prev = end
+    return n * max(1, repeat) / float(fps)
 
 
 # ----------------------------------------------------------------------------- frame helpers
@@ -166,7 +196,7 @@ def _gif_frame(arr):
 
 # ----------------------------------------------------------------------------- exporters
 def export_animation(frames, path, key, loop=0, fps=30, repeat=1, background="#ffffff", quality=85,
-                     progress=None):
+                     progress=None, audio_wav=None):
     """Write frames [(QImage, delay)] to `path` in format `key`. progress(done, total) -> False cancels.
     loop: 0 = forever, N = play N times (GIF/WEBP/APNG). repeat: how many times a video plays the sequence."""
     kind = FORMAT_BY_KEY[key][3]
@@ -226,7 +256,13 @@ def export_animation(frames, path, key, loop=0, fps=30, repeat=1, background="#f
     w, h = frames[0][0].width(), frames[0][0].height()
     pix_in = "rgba"
     cmd = [exe, "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix_in,
-           "-s", "%dx%d" % (w, h), "-r", str(fps), "-i", "-"] + _codec_args(key, quality) + [path]
+           "-s", "%dx%d" % (w, h), "-r", str(fps), "-i", "-"]
+    if audio_wav:
+        cmd += ["-i", audio_wav, "-map", "0:v", "-map", "1:a"]
+    cmd += _codec_args(key, quality)
+    if audio_wav:
+        cmd += _audio_args(key) + ["-shortest"]
+    cmd += [path]
     # frames per image from the running total, so rounding never drifts the overall timing
     counts, t, prev = [], 0.0, 0
     for _, d in frames:

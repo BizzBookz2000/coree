@@ -2,13 +2,13 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtCore import Qt, Signal, QSize, QTimer, QEvent
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPixmap, QPainter, QImage
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QListWidget, QListWidgetItem, QPushButton,
     QToolButton, QSlider, QLabel, QComboBox, QLineEdit, QColorDialog, QDialog, QPlainTextEdit,
     QFontComboBox, QSpinBox, QCheckBox, QDialogButtonBox, QFormLayout, QMenu, QFileDialog,
-    QMessageBox, QDoubleSpinBox, QSizePolicy,
+    QMessageBox, QDoubleSpinBox, QSizePolicy, QAbstractItemView,
 )
 
 from .document import BLEND_MODES, FMT, blank_image
@@ -44,6 +44,72 @@ def thumbnail(img, size=40):
 
 
 # =================================================================== Layers
+class LayerList(QListWidget):
+    """Layer list: drag a layer up or down to restack it; Delete / Ctrl+arrows from the keyboard."""
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDropIndicatorShown(True)
+
+    def dropEvent(self, e):
+        if e.source() is not self or self.currentRow() < 0:
+            e.ignore()
+            return
+        src = self.currentRow()
+        pos = e.position().toPoint()
+        it = self.itemAt(pos)
+        ind = self.dropIndicatorPosition()
+        if it is None:
+            ins = self.count()
+        else:
+            r = self.row(it)
+            rect = self.visualItemRect(it)
+            if ind == QAbstractItemView.AboveItem:
+                ins = r
+            elif ind == QAbstractItemView.BelowItem:
+                ins = r + 1
+            else:
+                ins = r if pos.y() < rect.center().y() else r + 1
+        # leave the list alone (Qt would move the row itself); the document is restacked and the list rebuilt
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
+        new_row = ins - (1 if src < ins else 0)
+        n = self.count()
+        if new_row != src:
+            QTimer.singleShot(0, lambda: self.panel.main.move_layer_to(n - 1 - src, n - 1 - new_row))
+        else:
+            QTimer.singleShot(0, self.panel.refresh)
+
+    def event(self, e):
+        if e.type() == QEvent.ShortcutOverride and self.state() != QAbstractItemView.EditingState and (
+                e.key() in (Qt.Key_Delete, Qt.Key_Backspace, Qt.Key_F2) or
+                (e.key() in (Qt.Key_Up, Qt.Key_Down) and e.modifiers() & Qt.ControlModifier)):
+            e.accept()
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        ctrl = bool(e.modifiers() & Qt.ControlModifier)
+        if self.state() == QAbstractItemView.EditingState:
+            return super().keyPressEvent(e)
+        if k in (Qt.Key_Delete, Qt.Key_Backspace) and not ctrl:
+            self.panel.main.delete_layer()
+        elif ctrl and k in (Qt.Key_Up, Qt.Key_Down):
+            self.panel.main.move_layer(1 if k == Qt.Key_Up else -1)
+        elif k == Qt.Key_F2:
+            if self.currentItem():
+                self.editItem(self.currentItem())
+        else:
+            super().keyPressEvent(e)
+
+
 class LayersPanel(QWidget):
     def __init__(self, main):
         super().__init__()
@@ -74,7 +140,9 @@ class LayersPanel(QWidget):
         row.addWidget(self.lock)
         lay.addLayout(row)
 
-        self.list = QListWidget()
+        self.list = LayerList(self)
+        self.list.setToolTip("Drag a layer up or down to restack it.  Delete removes · Ctrl+↑/↓ moves · "
+                             "double-click or F2 renames · tick box shows / hides")
         self.list.setIconSize(QSize(40, 40))
         self.list.setEditTriggers(QListWidget.DoubleClicked | QListWidget.EditKeyPressed)
         self.list.currentRowChanged.connect(self._row_changed)

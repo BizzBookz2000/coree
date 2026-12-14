@@ -122,7 +122,7 @@ build_app() {
         --exclude-module tkinter \
         --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets \
         --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml \
-        --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtCharts \
+        --hidden-import PySide6.QtMultimedia --exclude-module PySide6.QtCharts \
         --exclude-module PySide6.QtDataVisualization \
         ${FFFLAGS[@]+"${FFFLAGS[@]}"} \
         "$@" \

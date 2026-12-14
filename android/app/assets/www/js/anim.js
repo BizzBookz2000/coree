@@ -5,6 +5,7 @@ import { Muxer as WebmMuxer, ArrayBufferTarget as WebmTarget } from '../vendor/w
 import { zipSync } from '../vendor/fflate.js';
 import { gifFromFrames, loadUPNG } from './files.js';
 import { newCanvas, getData, canvasToBlob, sleep } from './util.js';
+import * as AU from './audio.js';
 
 // key, label, extension, kind, keeps transparency
 export const ANIM_FORMATS = [
@@ -73,7 +74,13 @@ async function pickCodec(list, w, h, fps, bitrate) {
   return null;
 }
 
-async function encodeVideo(frames, key, { fps, repeat, quality, background }, progress) {
+/** Length of one pass of the exported video in seconds (whole video frames). */
+export function videoPassSeconds(frames, fps) {
+  const total = frames.reduce((a, f) => a + (f.delay > 0 ? f.delay : 1 / fps), 0);
+  return Math.max(1, Math.round(total * fps)) / fps;
+}
+
+async function encodeVideo(frames, key, { fps, repeat, quality, background, doc, sound }, progress) {
   const w0 = frames[0].canvas.width, h0 = frames[0].canvas.height;
   const w = even(w0), h = even(h0);
   const flat = onBackground(frames, background || '#ffffff', w, h);
@@ -89,18 +96,29 @@ async function encodeVideo(frames, key, { fps, repeat, quality, background }, pr
       ? "This phone's video engine can't make H.264 video at this size. Try a smaller size, WEBM, or GIF."
       : "This phone's video engine can't make VP9 video. Try MP4 or GIF.");
   }
+  // sound from the audio strip
+  let snd = null, mixed = null;
+  if (sound && doc && AU.hasAudio(doc)) {
+    snd = await AU.pickAudioCodec(h264 ? 'mp4' : 'webm');
+    if (snd) mixed = await AU.mix(doc, videoPassSeconds(frames, fps), Math.max(1, repeat));
+  }
   let muxer, target;
   if (h264) {
     target = new Mp4Target();
-    muxer = new Mp4Muxer({ target, video: { codec: 'avc', width: w, height: h, frameRate: fps }, fastStart: 'in-memory', firstTimestampBehavior: 'offset' });
+    muxer = new Mp4Muxer({
+      target, video: { codec: 'avc', width: w, height: h, frameRate: fps }, fastStart: 'in-memory', firstTimestampBehavior: 'offset',
+      ...(snd ? { audio: { codec: snd.name, numberOfChannels: 2, sampleRate: snd.config.sampleRate } } : {}),
+    });
   } else {
     target = new WebmTarget();
     muxer = new WebmMuxer({
       target, type: key === 'mkv' ? 'matroska' : 'webm',
       video: { codec: config.codec.startsWith('vp8') ? 'V_VP8' : 'V_VP9', width: w, height: h, frameRate: fps },
+      ...(snd ? { audio: { codec: 'A_OPUS', numberOfChannels: 2, sampleRate: snd.config.sampleRate } } : {}),
       firstTimestampBehavior: 'offset',
     });
   }
+  if (snd) await AU.encodeAudio(mixed, snd, (chunk, meta) => muxer.addAudioChunk(chunk, meta));
   let failure = null;
   const enc = new VideoEncoder({
     output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
@@ -123,7 +141,9 @@ async function encodeVideo(frames, key, { fps, repeat, quality, background }, pr
   muxer.finalize();
   let bytes = new Uint8Array(target.buffer);
   if (key === 'mov') bytes = quickTimeBrand(bytes);
-  return new Blob([bytes], { type: MIME[key] });
+  const blob = new Blob([bytes], { type: MIME[key] });
+  blob.soundCodec = snd ? snd.name : (sound && doc && AU.hasAudio(doc) ? 'none' : null);
+  return blob;
 }
 
 /** Mark the MP4 container as a QuickTime movie (.mov). */
@@ -196,7 +216,7 @@ export async function exportAnimation(frames, key, opts, progress) {
 }
 
 export async function videoSupport() {
-  const r = { h264: false, vp9: false };
+  const r = { h264: false, vp9: false, aac: !!(await AU.pickAudioCodec('mp4').catch(() => null)), opus: !!(await AU.pickAudioCodec('webm').catch(() => null)) };
   if (typeof VideoEncoder === 'undefined') return r;
   r.h264 = !!(await pickCodec(['avc1.640028', 'avc1.42001f'], 640, 480, 30, 2e6));
   r.vp9 = !!(await pickCodec(['vp09.00.10.08', 'vp8'], 640, 480, 30, 2e6));

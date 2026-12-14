@@ -7,6 +7,8 @@ import * as ops from './ops.js';
 import * as S from './selection.js';
 import * as F from './files.js';
 import * as A from './anim.js';
+import * as AU from './audio.js';
+import './strip.js';
 import { renderText, DEFAULT_TEXT, BUILTIN_FONTS } from './text.js';
 import {
   h, toast, hint, openSheet, closeTopSheet, sheetOpen, closeAllSheets, ask, choose, confirmSheet,
@@ -681,6 +683,8 @@ Object.assign(App.prototype, {
     if (!this.doc.animated) return;
     this.stopPlay();
     this.doc.goToFrame(clamp(i, 0, this.doc.frames.length - 1));
+    this.playhead = this.doc.frameStarts()[this.doc.currentFrame];
+    if (this.astrip) this.astrip.ensureVisible(this.playhead);
     this.changed(false);
   },
 
@@ -825,47 +829,15 @@ Object.assign(App.prototype, {
       menuItem('Reverse frames', 'repeat', () => { s.close(); this.reverseFrames(); }),
       menuItem('Same delay for all…', 'list', () => { s.close(); this.allDelays(); }),
       menuItem('Select all frames', 'check', () => { s.close(); this.doc.frames.forEach((_, i) => this.selFrames.add(i)); this.renderFrames(); }),
+      menuItem('Add sound…', 'music', () => { s.close(); this.addAudioPick(); }),
+      menuItem('Sound options', 'audio-lines', () => { s.close(); this.audioClipMenu(); }),
+      menuItem('Move frame(s) to start', 'skip-back', () => { s.close(); this.moveFrames(this.selectedFrames(), 0); }),
+      menuItem('Move frame(s) to end', 'step-forward', () => { s.close(); this.moveFrames(this.selectedFrames(), this.doc.frames.length); }),
       menuItem('Open a video as frames', 'video', () => { s.close(); this.openVideoPick(); }),
       menuItem('Export animation / video', 'clapperboard', () => { s.close(); this.showExportAnim(); }),
       menuItem('Delete whole animation', 'trash-2', () => { s.close(); this.deleteAnimation(); }),
     ), buttons: [] });
-    s.body.append(h('div', { class: 'note' }, 'Tip: hold a frame to select several (for Delete, Reverse, delay, or Tween between two).'));
-  },
-
-  togglePlay() { this.playing ? this.stopPlay() : this.play(); },
-
-  play() {
-    const d = this.doc;
-    if (!d.animated || d.frames.length < 2) { toast('Add at least 2 frames to play'); return; }
-    d.capture();
-    this.playing = true;
-    this.playFrom = d.currentFrame;
-    this.playsLeft = d.loop;
-    $('#view').style.pointerEvents = 'none';
-    this.renderAnimControls();
-    const tick = () => {
-      if (!this.playing) return;
-      let nxt = d.currentFrame + 1;
-      if (nxt >= d.frames.length) {
-        if (this.playsLeft === 1) { this.stopPlay(); return; }
-        if (this.playsLeft > 1) this.playsLeft--;
-        nxt = 0;
-      }
-      d.goToFrame(nxt, false);
-      this.view.requestRender();
-      $$frames(d.currentFrame);
-      this.playT = setTimeout(tick, Math.max(20, d.frames[d.currentFrame].delay * 1000));
-    };
-    this.playT = setTimeout(tick, Math.max(20, d.frames[d.currentFrame].delay * 1000));
-  },
-
-  stopPlay() {
-    if (!this.playing) return;
-    this.playing = false;
-    clearTimeout(this.playT);
-    $('#view').style.pointerEvents = '';
-    this.doc.goToFrame(this.playFrom, false);
-    this.changed(false);
+    s.body.append(h('div', { class: 'note' }, 'Tips: drag a frame up, along the strip and back down to move it. Hold a frame to select several (then drag them together, or Delete, Reverse, set the delay, or Tween between two). Double-tap a frame to set its delay. With a keyboard: Space plays / pauses, arrows step, Ctrl+arrows move, Delete removes.'));
   },
 
   showExportAnim(presetKey = null) {
@@ -875,6 +847,7 @@ Object.assign(App.prototype, {
     const st = {
       key: presetKey || store.get('animFormat', 'gif'), size: big > 1920 ? Math.floor((1920 / big) * 100) : 100,
       fps: store.get('animFps', 30), repeat: Math.max(1, d.loop || 1), loop: d.loop, quality: store.get('animQuality', 85), bg: '#FFFFFF',
+      sound: AU.hasAudio(d),
     };
     const body = h('div');
     const draw = () => {
@@ -896,11 +869,16 @@ Object.assign(App.prototype, {
         body.append(field({ key: 'fps', label: 'Frame rate', type: 'select', value: st.fps, options: [[12, '12 fps'], [15, '15 fps'], [24, '24 fps'], [25, '25 fps'], [30, '30 fps'], [60, '60 fps']], onInput: (v) => { st.fps = +v; } }, get));
         body.append(field({ key: 'repeat', label: 'Play the animation through', type: 'range', min: 1, max: 50, value: st.repeat, suffix: 'times', onInput: (v) => { st.repeat = v; } }, get));
         body.append(field({ key: 'q', label: 'Quality', type: 'range', min: 10, max: 100, value: st.quality, onInput: (v) => { st.quality = v; } }, get));
+        if (AU.hasAudio(d)) body.append(field({ key: 'snd', label: "Include the audio strip's sound", type: 'checkbox', value: st.sound, onInput: (v) => { st.sound = v; } }, get));
+        else body.append(h('div', { class: 'dim' }, 'No sound - add some on the audio strip under the frames.'));
+      } else if (AU.hasAudio(d)) {
+        body.append(h('div', { class: 'dim' }, `${ext.toUpperCase()} files can't hold sound - pick MP4, MOV, M4V, WEBM or MKV to keep it.`));
       }
       if (kind === 'image') body.append(field({ key: 'loop', label: 'Plays', type: 'select', value: st.loop, options: LOOPS, onInput: (v) => { st.loop = +v; } }, get));
       if (!alpha) {
         body.append(field({ key: 'bg', label: 'Background (fills see-through areas)', type: 'color', value: st.bg, onInput: (v) => { st.bg = v; } }, get));
       }
+      body.append(field({ key: 'keep', label: 'Also keep an editable project in My projects', type: 'checkbox', value: this.keepProjects(), onInput: (v) => store.set('keepProjects', v) }, get));
       const gallery = ['gif', 'apng', 'mp4', 'mov', 'm4v', 'webm', 'mkv'].includes(st.key);
       body.append(h('div', { class: 'dests' },
         h('button', { class: 'primary', disabled: !gallery, html: icon('image') + 'Gallery', onclick: () => go('gallery') }),
@@ -925,14 +903,18 @@ Object.assign(App.prototype, {
       await nextFrame();
       const frames = A.collectFrames(d, st.size / 100);
       prog.set(0.08, 'Encoding…');
-      const blob = await A.exportAnimation(frames, key, { fps: st.fps, repeat: st.repeat, loop: st.loop, quality: st.quality, background: st.bg },
+      if (st.sound && kind === 'video' && AU.hasAudio(d)) prog.set(0.06, 'Mixing sound…');
+      const blob = await A.exportAnimation(frames, key, { fps: st.fps, repeat: st.repeat, loop: st.loop, quality: st.quality, background: st.bg, doc: d, sound: st.sound && kind === 'video' },
         (done, total) => { prog.set(0.08 + 0.85 * (done / total), `Frame ${done} of ${total}`); return !prog.cancelled; });
       if (prog.cancelled) throw new A.Cancelled();
       prog.set(0.95, 'Saving…');
       const name = `${baseName(d.name)}${kind === 'sequence' ? '_frames' : ''}.${ext}`;
       const r = await F.deliver(blob, name, dest, (f) => prog.set(0.95 + 0.05 * f));
       prog.close();
-      this.saveToast(r, `${(blob.size / 1048576).toFixed(1)} MB`);
+      const kept = r.ok && (await this.keepProjectCopy(name));
+      const extra = [`${(blob.size / 1048576).toFixed(1)} MB`, blob.soundCodec === 'none' ? "no sound - this phone can't encode it" : blob.soundCodec ? 'with sound' : '',
+        kept ? 'editable copy in My projects' : ''].filter(Boolean).join(' · ');
+      this.saveToast(r, extra);
     } catch (e) {
       prog.close();
       if (!(e instanceof A.Cancelled)) toast('Export failed: ' + (e.message || e), 6000); else toast('Export cancelled');
@@ -1012,6 +994,19 @@ Object.assign(App.prototype, {
     const kind = await F.sniff(blob);
     const ext = fileExt(name);
     try {
+      const kept = kind !== 'zip' && ext !== 'pie' ? await this.projectFor(name) : null;
+      if (kept) {
+        const pick = await choose('Editable project found', `There's an editable project kept for <b>${escapeHtml(name)}</b> (layers, frames and sound you can still change). Open it instead?`,
+          [{ label: 'Open the file', value: 'file' }, { label: 'Open the project', value: 'proj', kind: 'primary' }]);
+        if (pick === 'proj') {
+          const doc = await busy('Opening project…', () => F.readProject(kept.bytes));
+          doc.name = baseName(name);
+          doc.savedAs = null;
+          this.setDocument(doc);
+          toast(`Opened the project for ${name}`);
+          return;
+        }
+      }
       if (kind === 'zip' || ext === 'pie') {
         const doc = await busy('Opening project…', async () => F.readProject(new Uint8Array(await blob.arrayBuffer())));
         doc.name = baseName(name);
@@ -1085,8 +1080,21 @@ Object.assign(App.prototype, {
       prog.close();
       if (!frames.length) throw new Error('No frames could be read from that video');
       const doc = this.docFromFrames(frames, baseName(name));
+      let sound = false;
+      if (blob.size < 150 * 1048576) {
+        try {
+          const buf = await AU.decodeBytes(new Uint8Array(await blob.arrayBuffer()));
+          const secs = Math.min(doc.totalDuration(), Math.max(0, buf.duration - v.start));
+          if (secs > 0.05) {
+            const sid = doc.addAudioSource(`${baseName(name)} (sound).wav`, '.wav', AU.wavBytes(buf, v.start, secs));
+            doc.addAudioClip(sid, secs);
+            sound = true;
+          }
+        } catch (e) { /* the video has no sound this phone can read */ }
+      }
+      doc.dirty = false;
       this.setDocument(doc);
-      toast(`Opened ${frames.length} frames - edit them, then Export`);
+      toast(`Opened ${frames.length} frames${sound ? ' and the sound' : ''} - edit them, then Export`);
     } catch (e) {
       prog.close();
       toast(e.message, 5000);
@@ -1153,10 +1161,10 @@ Object.assign(App.prototype, {
         class: e === st.ext ? 'on' : '', onclick: () => { st.ext = e; draw(); }, html: `${escapeHtml(label)}<small>${escapeHtml(sub)}</small>`,
       })), h('button', { onclick: () => { s.close(); this.showExportAnim(); }, html: 'Video…<small>MP4, MOV, WEBM…</small>' })));
       if (['jpg', 'webp', 'pdf'].includes(st.ext)) body.append(field({ key: 'q', label: 'Quality', type: 'range', min: 10, max: 100, value: st.quality, onInput: (v) => { st.quality = v; } }, get));
-      if (st.ext === 'pie') body.append(h('div', { class: 'note' }, 'Keeps every layer, editable text and animation frames. Opens in CORE E EDITOR on Android, Windows and Mac.'));
+      if (st.ext === 'pie') body.append(h('div', { class: 'note' }, 'Keeps every layer, editable text, animation frames and the audio strip. Opens in CORE E EDITOR on Android, Windows and Mac.'));
       else if (d.animated && !layerOnly && ['gif', 'webp'].includes(st.ext)) {
         body.append(field({ key: 'anim', label: `Save all ${d.frames.length} frames as an animated ${st.ext.toUpperCase()}`, type: 'checkbox', value: st.animated, onInput: (v) => { st.animated = v; } }, get));
-      } else if (!layerOnly && (d.layers.length > 1 || d.animated)) body.append(h('div', { class: 'note' }, 'Picture files save one flat image. To keep layers editable later, also save a Project.'));
+      } else if (!layerOnly && (d.layers.length > 1 || d.animated)) body.append(h('div', { class: 'note' }, 'Picture files save one flat image. ' + (this.keepProjects() ? 'An editable copy (layers, frames, sound) is kept in Menu → My projects.' : 'To keep layers editable later, also save a Project.')));
       const gallery = st.ext !== 'pie' && F.IMAGE_FORMATS[st.ext][3];
       body.append(h('div', { class: 'dests' },
         h('button', { class: gallery ? 'primary' : '', disabled: !gallery, html: icon('image') + 'Gallery', onclick: () => go('gallery') }),
@@ -1178,7 +1186,8 @@ Object.assign(App.prototype, {
         const outName = blob.type === 'image/gif' && st.ext === 'webp' ? name.replace(/\.webp$/, '.gif') : name;
         const r = await F.deliver(blob, outName, dest);
         if (r.ok && !layerOnly) { d.name = st.name || d.name; d.savedAs = { ext: st.ext }; }
-        this.saveToast(r);
+        const kept = r.ok && !layerOnly && st.ext !== 'pie' && (await this.keepProjectCopy(outName));
+        this.saveToast(r, kept ? 'editable copy in My projects' : '');
         if (r.ok && !layerOnly && st.ext === 'pie') F.kvSet('autosave', null);
       } catch (e) {
         toast('Could not save: ' + (e.message || e), 5000);
@@ -1201,11 +1210,13 @@ Object.assign(App.prototype, {
       ['File', [
         ['New picture…', 'square-plus', () => this.newImage()],
         ['Open…', 'folder-open', () => this.openPick()],
+        ['My projects (editable copies)', 'folder-clock', () => this.showProjects()],
         ['Take a photo', 'camera', () => this.takePhoto()],
         ['Add picture as layer', 'image-plus', () => this.importLayer()],
         ['Open video as frames', 'video', () => this.openVideoPick()],
         ['Save / Share…', 'save', () => this.showSave()],
         ['Export animation / video', 'clapperboard', () => this.showExportAnim()],
+        ['Add sound to the animation…', 'music', () => this.addAudioPick()],
         ['Save the selected layer…', 'download', () => this.showSave(true)],
       ]],
       ['Edit', [
@@ -1266,7 +1277,7 @@ Object.assign(App.prototype, {
       ['Animation', [
         ['Show animation bar', 'film', () => this.toggleAnimBar(true)], ['New frame', 'square-plus', () => this.newFrame()],
         ['Duplicate frame + layers', 'copy', () => this.duplicateFrameLayers()],
-        ['Play / stop', 'play', () => { this.toggleAnimBar(true); this.togglePlay(); }], ['Tween…', 'step-forward', () => { this.toggleAnimBar(true); this.tween(); }],
+        ['Play / pause', 'play', () => { this.toggleAnimBar(true); this.togglePlay(); }], ['Tween…', 'step-forward', () => { this.toggleAnimBar(true); this.tween(); }],
         ['Frames from layers', 'layers', () => this.framesFromLayers()], ['Reverse frames', 'repeat', () => this.reverseFrames()],
         ['Same delay for all…', 'list', () => this.allDelays()], ['Export animation / video', 'clapperboard', () => this.showExportAnim()],
         ['Delete animation', 'trash-2', () => this.deleteAnimation()],
@@ -1295,7 +1306,7 @@ Object.assign(App.prototype, {
     const html = `<div class="guide">${[
       first ? '<b>Welcome!</b> Here is the short version - this guide is always in Menu → Help.' : '',
       '<b>Zoom and look around:</b> pinch with two fingers, drag with two fingers. Menu → View → Fit shows the whole picture.',
-      '<b>Layers:</b> the stack button at the top. + adds, the trash deletes, arrows reorder, the eye shows/hides, ⋮ has rename, resize, rotate and more.',
+      '<b>Layers:</b> the stack button at the top. + adds, the trash deletes, arrows or dragging the grip (⋮⋮) on the left reorder, the eye shows/hides, ⋮ has rename, resize, rotate and more.',
       '<b>Move pictures:</b> Move tool, then drag. In its options, turn on "Resize/rotate layer" to pinch-resize and twist a layer with two fingers.',
       '<b>Text:</b> Text tool, tap the picture. Tap existing text to edit it. Import your own fonts (.ttf/.otf) from the Text tool.',
       '<b>Crop:</b> Crop tool, drag the corners, pick a ratio, tap Apply crop.',
@@ -1303,7 +1314,9 @@ Object.assign(App.prototype, {
       '<b>Backgrounds:</b> Menu → Background: remove it (smart cut-out or plain backgrounds), one-step color, gradients, texture, a photo, a blurred photo, or an empty layer to paint on. Save as PNG to keep it see-through.',
       '<b>Colors:</b> the two swatches at the top. Tap the big one to create a color or type a code. Pick color takes one from the picture. Extract colors builds a palette from the picture. Tap a saved color to reuse it; hold it for more. Holding still with the Brush picks up the color under your finger.',
       '<b>Animation:</b> the film button. + frame copies the current frame; then move, show/hide or fade layers. The copy button next to it duplicates the frame AND its layers, so you can paint the new frame separately. Tween fills in the in-between frames. Set delays, tap Play, then Export as GIF, MP4, MOV, WEBM and more.',
-      '<b>Saving:</b> the save button. Gallery, Files, or Share. A Project (.pie) keeps your layers and opens on the Windows and Mac versions too. Your work is also kept automatically if you leave the app.',
+      '<b>Moving frames:</b> drag a frame up out of the strip, along, and back down to drop it in its new place. Hold a frame to pick several and drag them together. Double-tap a frame to set its delay.',
+      '<b>Sound:</b> in the Animation bar tap <b>Add sound</b>. Drag a clip to move it (it snaps to frames), drag its ends to trim, tap the ruler to move the red playhead, then split, fade in / out, raise or lower the volume. It plays with the animation and goes into MP4, MOV, WEBM and MKV exports.',
+      '<b>Saving:</b> the save button. Gallery, Files, or Share. A Project (.pie) keeps your layers, frames and sound and opens on the Windows and Mac versions too. Every picture or movie you save also keeps an editable copy in Menu → My projects, and opening that file again offers the project. Your work is also kept automatically if you leave the app.',
     ].filter(Boolean).map(g).join('')}</div>`;
     openSheet({ title: 'Quick guide', body: html, buttons: [{ label: 'Got it', kind: 'primary' }] });
   },
@@ -1319,8 +1332,10 @@ Object.assign(App.prototype, {
   // ================================================================== keys (Chromebooks, keyboards, DeX)
   bindKeys() {
     const tools = { v: 'move', b: 'brush', e: 'eraser', g: 'fill', i: 'picker', m: 'rect_sel', l: 'lasso', w: 'wand', y: 'magic', t: 'text', c: 'crop', h: 'hand' };
+    document.addEventListener('pointerdown', (e) => { if (!e.target.closest('#animbar') && !e.target.closest('.sheet')) this.stripFocus = null; }, true);
     window.addEventListener('keydown', (e) => {
       if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+      if (!sheetOpen() && this.stripKey(e)) return;
       const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
       if (k === ' ') { this.spaceDown = true; return; }
       if (mod) {
@@ -1366,13 +1381,5 @@ Object.assign(App.prototype, {
 
   onSaveResult(id, ok, msg) { F.onSaveResult(id, ok, msg); },
 });
-
-function $$frames(i) {
-  const host = document.getElementById('frames');
-  if (!host) return;
-  [...host.children].forEach((el, k) => el.classList.toggle('cur', k === i));
-  const cur = host.children[i];
-  if (cur) cur.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-}
 
 window.app = new App();

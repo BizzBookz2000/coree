@@ -17,7 +17,7 @@ import {
 } from './util.js';
 
 export const APP_NAME = 'CORE E EDITOR';
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.1.0';
 export const COPYRIGHT = '© 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.';
 
 // key, label, icon, hint
@@ -74,6 +74,8 @@ class App {
     this.userFonts = [];
     this.selFrames = new Set();
     this.playing = false;
+    this.playhead = 0;          // seconds, the red line on the audio strip
+    this.stripFocus = null;     // 'frames' | 'audio' when the keyboard controls the animation strips
     this.spaceDown = false;
     this.view = new View(this, $('#view'));
     this.autosave = debounce(() => this.doAutosave(), 4000);
@@ -428,7 +430,9 @@ class App {
       const s = Math.min(92 / L.w, 92 / L.h);
       g.imageSmoothingQuality = 'high';
       g.drawImage(L.canvas, (92 - L.w * s) / 2, (92 - L.h * s) / 2, L.w * s, L.h * s);
+      const grip = h('div', { class: 'lgrip', html: icon('grip-vertical'), title: 'Drag up or down to restack', 'aria-label': 'Drag to restack' });
       const row = h('div', { class: 'lrow' + (i === d.active ? ' on' : ''), onclick: () => { if (d.active !== i) { d.active = i; this.changed(false); } } },
+        grip,
         h('button', { class: 'tb', html: icon(L.visible ? 'eye' : 'eye-off'), 'aria-label': 'Show or hide',
           onclick: (e) => { e.stopPropagation(); d.pushUndo(); L.visible = !L.visible; d.touch(); this.changed(); } }),
         th,
@@ -436,6 +440,7 @@ class App {
           h('small', {}, [L.text ? 'Text' : '', L.locked ? 'Locked' : '', L.blend !== 'Normal' ? L.blend : '', L.opacity < 1 ? Math.round(L.opacity * 100) + '%' : ''].filter(Boolean).join(' · ') || `${L.w}×${L.h}`)),
         h('button', { class: 'tb', html: icon('ellipsis-vertical'), 'aria-label': 'Layer options', onclick: (e) => { e.stopPropagation(); d.active = i; this.changed(false); this.layerMenu(); } }));
       list.append(row);
+      this.attachLayerDrag(grip, row, list, i);
     }
     host.append(list);
     const lb = (ic, label, fn) => h('button', { html: icon(ic), title: label, 'aria-label': label, onclick: fn });
@@ -498,14 +503,18 @@ class App {
         tb('square-plus', 'New frame', () => this.newFrame()),
         tb('copy', 'Duplicate frame + layers', () => this.duplicateFrameLayers()),
         tb('trash-2', 'Delete frame', () => this.deleteFrames()),
-        tb('chevron-left', 'Move frame left', () => this.moveFrame(-1)),
-        tb('chevron-right', 'Move frame right', () => this.moveFrame(1)),
+        tb('chevron-left', 'Move frame left (or drag the frame up, along, and back down)', () => this.moveFrame(-1)),
+        tb('chevron-right', 'Move frame right (or drag the frame up, along, and back down)', () => this.moveFrame(1)),
         h('button', { class: 'chip', onclick: () => this.tween() }, 'Tween'),
         this.delaySel, this.loopSel, this.animInfo,
+        tb('audio-lines', 'Show / hide the audio strip', () => this.toggleAudioStrip()),
         tb('ellipsis-vertical', 'More', () => this.animMenu()),
         h('button', { class: 'chip primary', html: icon('clapperboard') + 'Export', onclick: () => this.showExportAnim() })),
-        h('div', { id: 'frames' }));
+        h('div', { id: 'frames' }),
+        this.buildAudioStrip());
+      bar.addEventListener('pointerdown', (e) => { this.stripFocus = e.target.closest('.audiobox') ? 'audio' : 'frames'; }, true);
     }
+    this.syncPlayhead();
     const f = d.frames[d.currentFrame];
     const dval = f ? f.delay : null;
     const known = DELAYS.find(([v]) => Math.abs(v - dval) < 1e-6);
@@ -517,8 +526,11 @@ class App {
     const lk = LOOPS.find(([v]) => v === d.loop);
     for (const [v, t] of LOOPS) this.loopSel.append(h('option', { value: v, selected: lk && lk[0] === v }, t));
     this.loopSel.append(h('option', { value: 'other', selected: !lk }, !lk ? `Play ${d.loop}× (other…)` : 'Other…'));
-    this.animInfo.textContent = d.animated ? `${d.currentFrame + 1} / ${d.frames.length} · ${d.totalDuration().toFixed(1)}s` : '';
+    const tt = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
+    this.animInfo.textContent = d.animated ? `${d.currentFrame + 1} / ${d.frames.length} · ${tt(this.playhead)} / ${tt(d.totalDuration())}` : '';
     this.playBtn.innerHTML = icon(this.playing ? 'square' : 'play');
+    this.audioBox.style.display = d.animated ? '' : 'none';
+    this.audioSelChanged();
   }
 
   renderFrames() {
@@ -539,16 +551,13 @@ class App {
       const g = c.getContext('2d');
       g.fillStyle = '#888'; g.fillRect(0, 0, c.width, c.height);
       g.drawImage(d.renderFrame(i, s), 0, 0);
-      const el = h('div', { class: 'frame' + (i === d.currentFrame ? ' cur' : '') + (this.selFrames.has(i) ? ' sel' : ''), onclick: (e) => {
+      const el = h('div', { class: 'frame' + (i === d.currentFrame ? ' cur' : '') + (this.selFrames.has(i) ? ' sel' : ''), ondblclick: () => this.setDelayFromSelect('other'), onclick: (e) => {
         if (el._long) { el._long = false; return; }  // a long-press already (un)selected it
         if (e.shiftKey) { this.selFrames.has(i) ? this.selFrames.delete(i) : this.selFrames.add(i); this.renderFrames(); return; }
         this.selFrames.clear();
         this.goFrame(i);
       } }, c, `${i + 1} · ${fr.delay}s`);
-      let t = 0;
-      el.addEventListener('pointerdown', () => { t = setTimeout(() => { this.selFrames.has(i) ? this.selFrames.delete(i) : this.selFrames.add(i); this.selFrames.add(d.currentFrame); el._long = true; this.renderFrames(); if (navigator.vibrate) navigator.vibrate(15); }, 500); });
-      el.addEventListener('pointerup', () => clearTimeout(t));
-      el.addEventListener('pointerleave', () => clearTimeout(t));
+      this.attachFrameDrag(el, i, host);
       host.append(el);
     });
     const cur = host.children[d.currentFrame];

@@ -3,7 +3,7 @@
 
 [Setup]
 AppName=CORE E EDITOR
-AppVersion=1.0.1
+AppVersion=1.1.0
 AppPublisher=ILLAHTAINMENT
 AppCopyright=(c) 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.
 DefaultDirName={autopf}\CORE E EDITOR
