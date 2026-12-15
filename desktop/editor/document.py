@@ -71,6 +71,8 @@ class Layer:
 
 
 class Document:
+    video_render = None  # set by the main window: fn(painter, doc, t) draws the video strip at time t
+
     def __init__(self, width=1280, height=800, background=QColor("white")):
         self.width = int(width)
         self.height = int(height)
@@ -91,6 +93,10 @@ class Document:
         self.audio_sources = {}   # sid -> {"name": str, "ext": ".mp3", "data": bytes}
         self.audio_clips = []     # [{"id","src","start","in","out","gain","fade_in","fade_out","mute"}] (seconds)
         self.audio_version = 0
+        # ---- video strip: clips of imported videos play under the layers (above the bottom layer)
+        self.video_sources = {}   # sid -> {"name", "ext", "data": bytes, "w", "h", "fps", "dur"}
+        self.video_clips = []     # [{"id","src","start","in","out","fit","t_in":{type,dur},"t_out":{...},"hide","link"}]
+        self.video_time = 0.0     # timeline time the canvas shows video at (the playhead)
         if background is None:
             self.layers.append(Layer("Layer 1", blank_image(width, height)))
             self._counter = 2
@@ -118,12 +124,14 @@ class Document:
     # ---- undo / redo ----
     def _snapshot(self):
         return (self.width, self.height, [l.clone() for l in self.layers], self.active,
-                copy.deepcopy(self.frames), self.current_frame, self.loop, copy.deepcopy(self.audio_clips))
+                copy.deepcopy(self.frames), self.current_frame, self.loop, copy.deepcopy(self.audio_clips),
+                copy.deepcopy(self.video_clips))
 
     def _restore(self, snap):
-        self.width, self.height, layers, self.active, frames, self.current_frame, self.loop, clips = snap
+        self.width, self.height, layers, self.active, frames, self.current_frame, self.loop, clips, vclips = snap
         self.layers = [l.clone() for l in layers]
         self.frames = copy.deepcopy(frames)
+        self.video_clips = copy.deepcopy(vclips)
         if clips != self.audio_clips:
             self.audio_clips = copy.deepcopy(clips)
             self.audio_version += 1
@@ -226,8 +234,13 @@ class Document:
         self.current_frame = 0
         self.touch()
 
-    def composite(self, layers=None, states=None, scale=1.0):
-        """Merge visible layers. `states` = {uid: state} overrides (used to render other animation frames)."""
+    def composite(self, layers=None, states=None, scale=1.0, video_t=-1.0):
+        """Merge visible layers. `states` = {uid: state} overrides (used to render other animation frames).
+        The video strip is drawn just above the bottom layer at time video_t (-1 = the playhead, None = no video)."""
+        if video_t is not None and video_t < 0:
+            video_t = self.video_time
+        draw_video = video_t is not None and self.video_clips and self.video_render is not None and \
+            (layers is None or layers is self.layers)
         w, h = max(1, round(self.width * scale)), max(1, round(self.height * scale))
         img = blank_image(w, h)
         p = QPainter(img)
@@ -243,8 +256,22 @@ class Document:
             p.setOpacity(op)
             p.setCompositionMode(BLEND_MODES.get(l.blend, QPainter.CompositionMode_SourceOver))
             p.drawImage(int(x), int(y), l.image)
+            if draw_video and l is self.layers[0]:
+                self._draw_video(p, video_t)
+                draw_video = False
+        if draw_video:  # bottom layer hidden
+            self._draw_video(p, video_t)
         p.end()
         return img
+
+    def _draw_video(self, p, t):
+        p.save()
+        p.setOpacity(1.0)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        try:
+            self.video_render(p, self, t)
+        finally:
+            p.restore()
 
     def crop(self, rect):
         rect = rect.normalized()
@@ -442,7 +469,50 @@ class Document:
         p = self.total_duration() if self.animated else 0.0
         if self.loop and self.loop > 0:
             return p * self.loop
-        return max(p, self.audio_end())
+        return max(p, self.audio_end(), self.video_end())
+
+    # ---- video strip
+    def video_end(self):
+        return max([c["start"] + c["out"] - c["in"] for c in self.video_clips if not c.get("hide")] or [0.0])
+
+    def add_video_source(self, name, ext, data, info):
+        import uuid
+        sid = uuid.uuid4().hex[:12]
+        w, h, fps, dur = info
+        self.video_sources[sid] = {"name": name, "ext": ext.lower(), "data": data, "w": w, "h": h, "fps": fps,
+                                   "dur": dur}
+        return sid
+
+    def add_video_clip(self, sid, length, start=0.0, src_in=0.0):
+        import uuid
+        c = {"id": uuid.uuid4().hex[:10], "src": sid, "start": max(0.0, start), "in": max(0.0, src_in),
+             "out": max(0.0, src_in) + max(0.05, length), "fit": "fit",
+             "t_in": {"type": "none", "dur": 0.0}, "t_out": {"type": "none", "dur": 0.0}, "hide": False, "link": None}
+        self.video_clips.append(c)
+        self.touch()
+        return c
+
+    def split_video_clip(self, clip, t):
+        import uuid
+        length = clip["out"] - clip["in"]
+        cut = t - clip["start"]
+        if cut <= 0.02 or cut >= length - 0.02:
+            return None
+        right = copy.deepcopy(clip)
+        right.update(id=uuid.uuid4().hex[:10], start=t, link=None)
+        right["in"] = clip["in"] + cut
+        right["t_in"] = {"type": "none", "dur": 0.0}
+        right["t_out"]["dur"] = min(right["t_out"]["dur"], length - cut)
+        clip["out"] = clip["in"] + cut
+        clip["t_out"] = {"type": "none", "dur": 0.0}
+        clip["t_in"]["dur"] = min(clip["t_in"]["dur"], cut)
+        self.video_clips.insert(self.video_clips.index(clip) + 1, right)
+        self.touch()
+        return right
+
+    def used_video_sources(self):
+        used = {c["src"] for c in self.video_clips}
+        return {k: v for k, v in self.video_sources.items() if k in used}
 
     def clip_length(self, c, end=None):
         """Length of a clip on the timeline. A looping clip repeats until the end of the timeline,
@@ -482,7 +552,7 @@ class Document:
         import uuid
         c = {"id": uuid.uuid4().hex[:10], "src": sid, "start": max(0.0, start), "in": max(0.0, src_in),
              "out": max(0.0, src_in) + max(0.01, length), "gain": 1.0, "fade_in": 0.0, "fade_out": 0.0,
-             "mute": False, "loop": False, "loop_from": None, "len": None}
+             "mute": False, "loop": False, "loop_from": None, "len": None, "link": None}
         self.audio_clips.append(c)
         self.audio_changed()
         return c
@@ -498,7 +568,7 @@ class Document:
             # the right part starts where the sound is at that moment and keeps looping from the same loop point
             sp = self.clip_src_time(clip, cut)
             lf = clip["in"] if clip.get("loop_from") is None else clip["loop_from"]
-            right = dict(clip, id=uuid.uuid4().hex[:10], start=t, loop_from=lf,
+            right = dict(clip, id=uuid.uuid4().hex[:10], start=t, loop_from=lf, link=None,
                          len=(length - cut) if clip.get("len") else None, fade_in=0.0,
                          fade_out=min(clip["fade_out"], length - cut), **{"in": sp})
             if right["out"] - sp < 0.02:  # landed right at a loop seam
@@ -510,7 +580,7 @@ class Document:
             self.audio_clips.insert(self.audio_clips.index(clip) + 1, right)
             self.audio_changed()
             return right
-        right = dict(clip, id=uuid.uuid4().hex[:10], start=t, **{"in": clip["in"] + cut})
+        right = dict(clip, id=uuid.uuid4().hex[:10], start=t, link=None, **{"in": clip["in"] + cut})
         right["fade_in"] = 0.0
         right["fade_out"] = min(clip["fade_out"], length - cut)
         clip["out"] = clip["in"] + cut
@@ -593,10 +663,10 @@ class Document:
             return self._live_states()
         return self.frames[i]["states"]
 
-    def render_frame(self, i, scale=1.0):
+    def render_frame(self, i, scale=1.0, video_t=None):
         if not self.frames:
-            return self.composite(scale=scale)
-        return self.composite(states=self.frame_states(i), scale=scale)
+            return self.composite(scale=scale, video_t=video_t)
+        return self.composite(states=self.frame_states(i), scale=scale, video_t=video_t)
 
     def total_duration(self):
         return sum(max(f["delay"], 0.0) for f in self.frames)

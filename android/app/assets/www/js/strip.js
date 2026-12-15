@@ -4,9 +4,10 @@
 import { App, store, DELAYS } from './app.js';
 import { Doc } from './doc.js';
 import * as AU from './audio.js';
+import * as V from './video.js';
 import * as F from './files.js';
 import { h, toast, hint, openSheet, ask, menuItem, icon, confirmSheet } from './ui.js';
-import { $, clamp, baseName, fileExt, nextFrame, escapeHtml, canvasToBlob } from './util.js';
+import { $, clamp, baseName, fileExt, nextFrame, escapeHtml, canvasToBlob, newCanvas } from './util.js';
 
 const timeText = (t) => { t = Math.max(0, t); return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`; };
 const uid = () => Math.random().toString(16).slice(2, 12).padEnd(10, '0');
@@ -187,6 +188,7 @@ class AudioStripView {
     const px = this.xOf(this.app.playhead);
     g.fillStyle = '#ff5050'; g.fillRect(px - 1, 0, 2, H);
     g.beginPath(); g.moveTo(px - 6, 0); g.lineTo(px + 6, 0); g.lineTo(px, 8); g.fill();
+    if (this.app.vstrip) this.app.vstrip.draw();
   }
 
   down(e) {
@@ -282,6 +284,206 @@ class AudioStripView {
     this.drag = null;
     if (!d) return;
     if (d.mode === 'pan' && !d.moved) { this.selected = null; this.app.audioSelChanged(); this.app.seek(this.tOf(e.offsetX)); }
+    if (d.undo) { this.app.updateTitle(); this.app.autosave(); }
+  }
+}
+
+// =================================================================== video strip view
+class VideoStripView {
+  constructor(app) {
+    this.app = app;
+    this.selected = null;
+    this.drag = null;
+    this.canvas = h('canvas', { class: 'vstrip', tabindex: 0 });
+    const c = this.canvas;
+    c.addEventListener('pointerdown', (e) => this.down(e));
+    c.addEventListener('pointermove', (e) => this.move(e));
+    c.addEventListener('pointerup', (e) => this.up(e));
+    c.addEventListener('pointercancel', () => { this.drag = null; });
+    c.addEventListener('dblclick', (e) => { const cl = this.clipAt(e.offsetX); if (cl) { this.selected = cl.id; this.app.videoTransitionSheet(); } });
+    c.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const as = this.app.astrip;
+      if (e.ctrlKey || e.metaKey) as.zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.offsetX);
+      else { as.offset = clamp(as.offset + (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY), 0, as.maxOffset()); as.draw(); }
+    }, { passive: false });
+    new ResizeObserver(() => this.draw()).observe(c);
+  }
+
+  get doc() { return this.app.doc; }
+  get pps() { return this.app.astrip.pps; }
+  xOf(t) { return this.app.astrip.xOf(t); }
+  tOf(x) { return this.app.astrip.tOf(x); }
+  clip(id = this.selected) { return this.doc.videoClips.find((c) => c.id === id) || null; }
+  rect(c) { return [this.xOf(c.start), this.xOf(c.start + c.out - c.in), 3, this.canvas.clientHeight - 3]; }
+  clipAt(x) {
+    const list = [...this.doc.videoClips].sort((a, b) => b.start - a.start);
+    for (const c of list) { const [x0, x1] = this.rect(c); if (x >= x0 - 4 && x <= x1 + 4) return c; }
+    return null;
+  }
+  handles(c) {
+    const L = c.out - c.in, ti = c.t_in || {}, to = c.t_out || {};
+    return [this.xOf(c.start + (ti.type && ti.type !== 'none' ? ti.dur : 0)), this.xOf(c.start + L - (to.type && to.type !== 'none' ? to.dur : 0))];
+  }
+
+  snap(t, exclude, free) {
+    if (free) return t;
+    const d = this.doc, c = [0, this.app.playhead];
+    if (d.animated) {
+      const st = d.frameStarts(), pas = st[st.length - 1], end = Math.max(d.timelineEnd(), pas) + 30;
+      for (let k = 0; pas > 0 && k * pas <= end && k < 400; k++) for (const s0 of st) c.push(k * pas + s0);
+    }
+    for (const k of d.videoClips) if (k.id !== exclude) c.push(k.start, k.start + k.out - k.in);
+    for (const k of d.audioClips) if (k.link !== exclude) c.push(k.start, k.start + d.clipLength(k));
+    let best = t, bd = 1e9;
+    for (const s of c) { const dd = Math.abs(s - t); if (dd < bd) { bd = dd; best = s; } }
+    return bd * this.pps <= 10 ? best : t;
+  }
+
+  draw() {
+    const c = this.canvas, d = this.doc;
+    const W = c.clientWidth, H = c.clientHeight;
+    if (!W || !H) return;
+    const dpr = window.devicePixelRatio || 1;
+    if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    const g = c.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.fillStyle = '#222228'; g.fillRect(0, 0, W, H);
+    if (d.animated) {
+      const st = d.frameStarts(), pas = st[st.length - 1], total = d.timelineEnd();
+      g.fillStyle = '#3c4254';
+      for (let k = 0; pas > 0 && k * pas < Math.max(total, pas) && this.xOf(k * pas) < W && k < 2000; k++) {
+        for (let i = 0; i < st.length - 1; i++) { const x = this.xOf(k * pas + st[i]); if (x >= 0 && x <= W) g.fillRect(x, 0, 1, 5); }
+      }
+      const xe = this.xOf(total);
+      if (xe < W) {
+        g.fillStyle = 'rgba(0,0,0,0.3)'; g.fillRect(Math.max(0, xe), 0, W, H);
+        g.strokeStyle = '#e65a5a'; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(xe + 0.5, 0); g.lineTo(xe + 0.5, H); g.stroke(); g.setLineDash([]);
+      }
+    }
+    if (!d.videoClips.length) {
+      g.fillStyle = '#999'; g.font = '12px sans-serif';
+      g.fillText('🎬 No video yet - tap Add video. It plays under your layers, so text and drawings sit on top.', 8, H / 2 + 4);
+    }
+    for (const cl of [...d.videoClips].sort((a, b) => a.start - b.start)) {
+      const [x0, x1, y0, y1] = this.rect(cl);
+      if (x1 < 0 || x0 > W) continue;
+      const sel = cl.id === this.selected;
+      g.fillStyle = cl.hide ? '#5a5a60' : (sel ? '#4a5ba0' : '#39477e');
+      g.beginPath(); g.roundRect(x0, y0, Math.max(3, x1 - x0), y1 - y0, 5); g.fill();
+      const src = d.videoSources[cl.src];
+      const th = y1 - y0 - 6;
+      if (src && V.hasThumbs(cl.src) && th > 8) {
+        const tw = Math.max(8, Math.round(th * src.w / Math.max(1, src.h)));
+        g.save(); g.beginPath(); g.rect(x0 + 2, y0 + 3, Math.max(0, x1 - x0 - 4), th); g.clip();
+        g.globalAlpha = cl.hide ? 0.45 : 0.9;
+        let x = x0 + 2;
+        if (x < -tw) x += Math.floor((-tw - x) / tw) * tw;
+        for (; x < Math.min(x1, W); x += tw + 1) { const im = V.thumbAt(cl.src, cl.in + (x - x0) / this.pps); if (im) g.drawImage(im, x, y0 + 3, tw, th); }
+        g.restore();
+      }
+      const [xi, xo] = this.handles(cl);
+      g.fillStyle = 'rgba(0,0,0,0.45)'; g.strokeStyle = 'rgba(255,255,255,0.8)';
+      if (xi > x0) { g.beginPath(); g.moveTo(x0, y0); g.lineTo(xi, y0); g.lineTo(x0, y1); g.closePath(); g.fill(); g.stroke(); }
+      if (xo < x1) { g.beginPath(); g.moveTo(xo, y0); g.lineTo(x1, y0); g.lineTo(x1, y1); g.closePath(); g.fill(); g.stroke(); }
+      if (sel) {
+        g.fillStyle = '#fff'; g.fillRect(xi - 5, y0, 10, 10); g.fillRect(xo - 5, y0, 10, 10);
+        g.strokeStyle = '#ffcc33'; g.lineWidth = 2; g.beginPath(); g.roundRect(x0, y0, Math.max(3, x1 - x0), y1 - y0, 5); g.stroke(); g.lineWidth = 1;
+      }
+      const bits = [];
+      if (cl.t_in && cl.t_in.type !== 'none') bits.push('in: ' + V.TRANSITION_NAMES[cl.t_in.type]);
+      if (cl.t_out && cl.t_out.type !== 'none') bits.push('out: ' + V.TRANSITION_NAMES[cl.t_out.type]);
+      const label = `${cl.hide ? '🙈 ' : ''}${cl.link ? '🔗 ' : ''}${src ? src.name : '?'}${bits.length ? '   ' + bits.join(' · ') : ''}`;
+      g.save(); g.beginPath(); g.rect(x0, y0, Math.max(0, x1 - x0 - 4), y1 - y0); g.clip();
+      g.font = '11px sans-serif';
+      g.fillStyle = 'rgba(0,0,0,0.5)'; g.fillRect(x0 + 3, y1 - 16, g.measureText(label).width + 8, 14);
+      g.fillStyle = '#fff'; g.fillText(label, x0 + 7, y1 - 5);
+      g.restore();
+    }
+    const px = this.xOf(this.app.playhead);
+    g.fillStyle = '#ff5050'; g.fillRect(px - 1, 0, 2, H);
+  }
+
+  down(e) {
+    this.app.stripFocus = 'video';
+    const x = e.offsetX, y = e.offsetY;
+    const c = this.clipAt(x);
+    this.canvas.setPointerCapture(e.pointerId);
+    if (!c) { this.drag = { mode: 'pan', x, off: this.app.astrip.offset, moved: false }; return; }
+    const wasSel = this.selected === c.id;
+    this.selected = c.id;
+    this.app.videoSelChanged();
+    const [x0, x1, y0] = this.rect(c);
+    const [xi, xo] = this.handles(c);
+    const touch = e.pointerType !== 'mouse', edge = touch ? 14 : 7;
+    let mode = 'move';
+    if (wasSel && y <= y0 + 16 && Math.abs(x - xi) <= 10) mode = 't_in';
+    else if (wasSel && y <= y0 + 16 && Math.abs(x - xo) <= 10) mode = 't_out';
+    else if (Math.abs(x - x0) <= edge && x - x0 < (x1 - x0) / 3) mode = 'trim_l';
+    else if (Math.abs(x - x1) <= edge && x1 - x < (x1 - x0) / 3) mode = 'trim_r';
+    const a = this.app.linkedAudio(c);
+    this.drag = { mode, x, orig: JSON.parse(JSON.stringify(c)), clip: c, a, aorig: a ? { ...a } : null, undo: false };
+    clearTimeout(this.lp);
+    if (touch) this.lp = setTimeout(() => { if (this.drag && !this.drag.undo) { this.drag = null; this.app.videoClipMenu(); } }, 550);
+    this.draw();
+  }
+
+  move(e) {
+    const d = this.drag, x = e.offsetX;
+    if (!d) return;
+    if (d.mode === 'pan') {
+      if (Math.abs(x - d.x) > 4) d.moved = true;
+      const as = this.app.astrip;
+      as.offset = clamp(d.off - (x - d.x), 0, as.maxOffset());
+      as.draw(); this.draw();
+      return;
+    }
+    const c = d.clip, o = d.orig;
+    if (!d.undo) {
+      if (Math.abs(x - d.x) < 4) return;
+      clearTimeout(this.lp);
+      const cur = JSON.parse(JSON.stringify(c)), acur = d.a ? { ...d.a } : null;
+      Object.assign(c, JSON.parse(JSON.stringify(o)));
+      if (d.a) Object.assign(d.a, d.aorig);
+      this.doc.pushUndo();
+      Object.assign(c, cur);
+      if (d.a) Object.assign(d.a, acur);
+      d.undo = true;
+    }
+    const dt = (x - d.x) / this.pps, free = e.altKey, L = o.out - o.in;
+    const src = this.doc.videoSources[c.src] || {};
+    const srcLen = src.dur || o.out;
+    if (d.mode === 'move') {
+      const s = Math.max(0, o.start + dt);
+      let s2 = this.snap(s, c.id, free);
+      if (s2 === s) { const e2 = this.snap(s + L, c.id, free); if (e2 - L >= 0) s2 = e2 - L; }
+      c.start = Math.max(0, s2);
+    } else if (d.mode === 'trim_l') {
+      const ns = this.snap(Math.max(0, o.start + dt), c.id, free);
+      const ni = clamp(o.in + (ns - o.start), 0, o.out - 0.1);
+      c.in = ni; c.start = Math.max(0, o.start + (ni - o.in));
+    } else if (d.mode === 'trim_r') {
+      const ne = this.snap(o.start + L + dt, c.id, free);
+      c.out = clamp(o.in + ne - o.start, o.in + 0.1, srcLen);
+    } else {
+      const k = d.mode, other = c[k === 't_in' ? 't_out' : 't_in'];
+      if (c[k].type === 'none') c[k].type = 'dissolve';
+      const od = o[k].type !== 'none' ? o[k].dur : 0;
+      const room = L - (other.type !== 'none' ? other.dur : 0);
+      c[k].dur = +clamp(od + (k === 't_in' ? dt : -dt), 0, room).toFixed(3);
+    }
+    for (const k of ['t_in', 't_out']) c[k].dur = Math.min(c[k].dur, c.out - c.in);
+    this.app.syncLinkedAudio(c, o, d.a, d.aorig);
+    this.doc.touch();
+    this.app.videoEdited();
+  }
+
+  up(e) {
+    clearTimeout(this.lp);
+    const d = this.drag;
+    this.drag = null;
+    if (!d) return;
+    if (d.mode === 'pan' && !d.moved) { this.selected = null; this.app.videoSelChanged(); this.app.seek(this.tOf(e.offsetX)); }
     if (d.undo) { this.app.updateTitle(); this.app.autosave(); }
   }
 }
@@ -665,6 +867,319 @@ Object.assign(App.prototype, {
       'When a clip is selected, drag the white squares on its top corners to fade. Tap the ruler to move the playhead. Hold a clip for this menu.'));
   },
 
+  // ---------------------------------------------------------------- video strip
+  buildVideoStrip() {
+    const tb = (ic, label, fn) => h('button', { class: 'tb', html: icon(ic), title: label, 'aria-label': label, onclick: fn });
+    const chip = (ic, text, label, fn) => h('button', { class: 'chip', html: icon(ic) + text, title: label, onclick: fn });
+    Doc.videoRender = V.render;
+    V.setRedraw(() => { if (!this.playing) { this.view.videoTick = (this.view.videoTick || 0) + 1; this.view.requestRender(); } });
+    this.vstrip = new VideoStripView(this);
+    this.tInBtn = chip('trending-up', 'In: None', 'Transition at the start of the clip', () => this.videoTransitionPick('t_in'));
+    this.tOutBtn = chip('trending-down', 'Out: None', 'Transition at the end of the clip', () => this.videoTransitionPick('t_out'));
+    this.fitBtn = tb('maximize', 'Fit inside the canvas / fill the canvas', () => this.videoFitToggle());
+    this.hideBtn = tb('eye-off', 'Hide / show the clip', () => this.videoHide());
+    this.videoInfo = h('span', { class: 'animinfo' });
+    const box = h('div', { class: 'videobox' },
+      h('div', { class: 'animrow' },
+        chip('video', 'Add video', 'Add a video at the playhead. Its sound goes on the audio strip, linked', () => this.addVideoPick()),
+        tb('scissors', 'Split the video clip at the red playhead (splits its sound too)', () => this.videoSplit()),
+        this.tInBtn, this.tOutBtn,
+        chip('copy', 'Dissolve', 'Dissolve into the next clip: they overlap and cross-fade', () => this.videoDissolveNext()),
+        this.fitBtn, this.hideBtn,
+        tb('trash-2', 'Delete the clip and its linked sound', () => this.videoDelete()),
+        tb('ellipsis-vertical', 'More video options', () => this.videoClipMenu()),
+        this.videoInfo),
+      this.vstrip.canvas);
+    box.hidden = !store.get('showVideo', true);
+    this.videoBox = box;
+    this.videoSelChanged();
+    return box;
+  },
+
+  toggleVideoStrip() {
+    if (!this.videoBox) return;
+    this.videoBox.hidden = !this.videoBox.hidden;
+    store.set('showVideo', !this.videoBox.hidden);
+    if (!this.videoBox.hidden) this.vstrip.draw();
+    this.view.resize();
+  },
+
+  showVideoTime() {
+    const d = this.doc;
+    if (!d.videoClips.length || this.playing) { if (this.vstrip) this.vstrip.draw(); return; }
+    d.videoTime = this.playhead;
+    V.syncTo(d, this.playhead, false);
+    this.view.videoTick = (this.view.videoTick || 0) + 1;
+    this.view.requestRender();
+    if (this.vstrip) this.vstrip.draw();
+  },
+
+  linkedAudio(c) { return c && c.link ? this.doc.audioClips.find((a) => a.id === c.link) || null : null; },
+
+  syncLinkedAudio(c, o, a, ao) {
+    if (!a || !ao) return;
+    a.start = Math.max(0, ao.start + (c.start - o.start));
+    a.in = Math.max(0, ao.in + (c.in - o.in));
+    a.out = Math.max(a.in + 0.05, ao.out + (c.out - o.out));
+    this.doc.audioChanged();
+  },
+
+  videoSelChanged() {
+    if (!this.vstrip) return;
+    const c = this.vstrip.clip();
+    if (this.vstrip.selected && !c) this.vstrip.selected = null;
+    const name = (tr) => V.TRANSITION_NAMES[(tr && tr.type) || 'none'];
+    this.tInBtn.innerHTML = icon('trending-up') + 'In: ' + (c ? name(c.t_in) : 'None');
+    this.tOutBtn.innerHTML = icon('trending-down') + 'Out: ' + (c ? name(c.t_out) : 'None');
+    this.fitBtn.classList.toggle('on', !!(c && c.fit === 'fill'));
+    this.hideBtn.classList.toggle('on', !!(c && c.hide));
+    const n = this.doc.videoClips.length;
+    this.videoInfo.textContent = c ? `${timeText(c.start)} – ${timeText(c.start + c.out - c.in)}` : (n ? `${n} clip${n === 1 ? '' : 's'}` : '');
+    this.vstrip.draw();
+  },
+
+  videoEdited(msg) {
+    this.doc.dirty = true;
+    this.videoSelChanged();
+    if (this.astrip) { this.audioSelChanged(); }
+    this.doc.videoTime = this.playhead;
+    V.syncTo(this.doc, this.playhead, false);
+    this.view.videoTick = (this.view.videoTick || 0) + 1;
+    this.view.requestRender();
+    this.updateTitle();
+    this.autosave();
+    if (msg) hint(msg);
+  },
+
+  videoTarget() {
+    let c = this.vstrip && this.vstrip.clip();
+    if (!c) {
+      const under = this.doc.videoClips.filter((k) => k.start <= this.playhead && this.playhead < k.start + k.out - k.in);
+      c = under.length ? under[under.length - 1] : (this.doc.videoClips.length === 1 ? this.doc.videoClips[0] : null);
+      if (c && this.vstrip) this.vstrip.selected = c.id;
+    }
+    if (!c) toast('Tap a video clip on the video strip first');
+    return c;
+  },
+
+  addVideoPick() {
+    this.pickFile('#fVideoStrip', 'video/*', async (files) => this.addVideoFiles(files, this.doc.videoClips.length ? this.playhead : 0));
+  },
+
+  async addVideoFiles(files, start = 0) {
+    this.stopPlay();
+    const d = this.doc;
+    let added = 0;
+    for (const f of files) {
+      let info;
+      try {
+        hint('Reading video…', 20000);
+        info = await V.readInfo(f);
+        hint('', 1);
+      } catch (e) { hint('', 1); toast(`Couldn't open ${f.name}: ${e.message || e}`, 5000); continue; }
+      if (!added) {
+        d.pushUndo();
+        if (d.layers.length === 1 && !d.animated && !d.videoClips.length && (d.width !== info.w || d.height !== info.h)) {
+          let nw = info.w, nh = info.h;
+          if (Math.max(nw, nh) > 1920) { const k = 1920 / Math.max(nw, nh); nw = Math.round(nw * k / 2) * 2; nh = Math.round(nh * k / 2) * 2; }
+          if (await confirmSheet('Canvas size', `Make the canvas the video's size (${nw} × ${nh})?`, 'Yes, match it')) this.matchCanvasTo(nw, nh);
+        }
+        if (!d.animated) d.startAnimation();
+        this.toggleAnimBar(true);
+        if (!this.vstrip) this.renderAnimControls();
+      }
+      const ext = '.' + (fileExt(f.name) || 'mp4');
+      const sid = d.addVideoSource(f.name, ext, f, info);
+      const c = d.addVideoClip(sid, info.dur, start);
+      // its sound goes on the audio strip, linked
+      if (f.size < 150 * 1048576) {
+        try {
+          const buf = await AU.decodeBytes(new Uint8Array(await f.arrayBuffer()));
+          const asid = d.addAudioSource(f.name.replace(/\.[^.]+$/, '') + ' (sound).wav', '.wav', AU.wavBytes(buf, 0, info.dur));
+          await AU.decodeSource(d, asid);
+          const ac = d.addAudioClip(asid, Math.min(buf.duration, info.dur), start);
+          ac.link = c.id;
+          c.link = ac.id;
+        } catch (e) { /* no sound the phone can read */ }
+      }
+      hint('Making the strip pictures…', 20000);
+      await V.makeThumbs(d, sid).catch(() => {});
+      hint('', 1);
+      start += info.dur;
+      this.vstrip.selected = c.id;
+      added++;
+    }
+    if (!added) return;
+    if (this.videoBox.hidden) this.toggleVideoStrip();
+    this.changed();
+    this.astrip.fit();
+    this.videoEdited('Video added - tap Play to watch it with your layers on top');
+    requestAnimationFrame(() => { this.view.resize(); this.view.fit(); });
+  },
+
+  matchCanvasTo(w, h) {
+    const d = this.doc, l = d.layers[0];
+    let color = '#ffffff';
+    try { const p = l.canvas.getContext('2d').getImageData(0, 0, 1, 1).data; color = `rgba(${p[0]},${p[1]},${p[2]},${p[3] / 255})`; } catch (e) { /* keep white */ }
+    const c = newCanvas(w, h), g = c.getContext('2d');
+    g.fillStyle = color; g.fillRect(0, 0, w, h);
+    l.canvas = c; l.x = 0; l.y = 0;
+    d.width = w; d.height = h;
+    d.touch();
+    this.view.fit();
+  },
+
+  videoSplit() {
+    const d = this.doc, t = this.playhead;
+    const sel = this.vstrip && this.vstrip.clip();
+    const inside = (k) => k.start < t && t < k.start + k.out - k.in;
+    const targets = sel && inside(sel) ? [sel] : d.videoClips.filter(inside);
+    if (!targets.length) { toast('Move the red playhead over a video clip (tap the strip), then split'); return; }
+    this.stopPlay();
+    d.pushUndo();
+    let right = null;
+    for (const k of targets) {
+      const a = this.linkedAudio(k);
+      const r = d.splitVideoClip(k, t);
+      if (!r) continue;
+      right = r;
+      if (a) { const ar = d.splitAudioClip(a, t); if (ar) { ar.link = r.id; r.link = ar.id; } }
+    }
+    if (right) this.vstrip.selected = right.id;
+    this.videoEdited(`Split at ${timeText(t)}`);
+  },
+
+  async videoTransitionPick(key) {
+    const c = this.videoTarget();
+    if (!c) return;
+    const L = c.out - c.in;
+    const cur = c[key] || { type: 'none', dur: 0 };
+    const v = await ask(key === 't_in' ? 'Transition at the start' : 'Transition at the end', [
+      { key: 'type', label: 'Transition', type: 'select', options: V.TRANSITIONS, value: cur.type || 'none' },
+      { key: 'dur', label: 'How long (seconds)', type: 'range', min: 0.1, max: Math.max(0.2, Math.min(5, L)), step: 0.05, value: cur.dur > 0 ? cur.dur : Math.min(0.75, L / 2), suffix: ' s' },
+    ]);
+    if (!v) return;
+    this.stopPlay();
+    this.doc.pushUndo();
+    const other = c[key === 't_in' ? 't_out' : 't_in'];
+    const room = L - (other.type !== 'none' ? other.dur : 0);
+    c[key] = { type: v.type, dur: v.type === 'none' ? 0 : +clamp(+v.dur, 0, room).toFixed(3) };
+    this.doc.touch();
+    this.videoEdited(`Transition ${key === 't_in' ? 'in' : 'out'}: ${V.TRANSITION_NAMES[v.type]}`);
+  },
+
+  async videoTransitionSheet() { await this.videoTransitionPick('t_in'); },
+
+  videoDissolveNext() {
+    const c = this.videoTarget();
+    if (!c) return;
+    const end = c.start + c.out - c.in;
+    const later = this.doc.videoClips.filter((k) => k !== c && k.start >= c.start + 0.01).sort((a, b) => a.start - b.start);
+    if (!later.length) { toast("There's no clip after this one to dissolve into"); return; }
+    const n = later[0];
+    const dd = Math.min(0.75, (c.out - c.in) / 2, (n.out - n.in) / 2);
+    this.stopPlay();
+    this.doc.pushUndo();
+    const shift = (end - dd) - n.start;
+    for (const k of later) {
+      const a = this.linkedAudio(k);
+      k.start = Math.max(0, k.start + shift);
+      if (a) a.start = Math.max(0, a.start + shift);
+    }
+    n.t_in = { type: 'dissolve', dur: +dd.toFixed(3) };
+    this.doc.audioChanged();
+    this.doc.touch();
+    this.vstrip.selected = n.id;
+    this.videoEdited(`Dissolve: ${dd.toFixed(2)} s cross-fade into the next clip`);
+  },
+
+  videoFitToggle() {
+    const c = this.videoTarget();
+    if (!c) return;
+    this.doc.pushUndo();
+    c.fit = c.fit === 'fill' ? 'fit' : 'fill';
+    this.doc.touch();
+    this.videoEdited(c.fit === 'fill' ? 'Video fills the canvas (edges cropped)' : 'Whole video fits inside the canvas');
+  },
+
+  videoHide() {
+    const c = this.videoTarget();
+    if (!c) return;
+    this.doc.pushUndo();
+    c.hide = !c.hide;
+    this.doc.touch();
+    this.videoEdited(c.hide ? 'Clip hidden' : 'Clip shown');
+  },
+
+  videoDelete() {
+    const c = this.vstrip && this.vstrip.clip();
+    if (!c) { toast('Tap a video clip on the video strip first'); return; }
+    this.stopPlay();
+    this.doc.pushUndo();
+    const a = this.linkedAudio(c);
+    if (a) { this.doc.audioClips.splice(this.doc.audioClips.indexOf(a), 1); this.doc.audioChanged(); }
+    this.doc.videoClips.splice(this.doc.videoClips.indexOf(c), 1);
+    this.vstrip.selected = null;
+    this.doc.touch();
+    this.videoEdited('Clip deleted (Undo brings it back)');
+  },
+
+  videoDuplicate() {
+    const c = this.videoTarget();
+    if (!c) return;
+    this.doc.pushUndo();
+    const n = JSON.parse(JSON.stringify(c));
+    Object.assign(n, { id: uid(), start: c.start + c.out - c.in, link: null });
+    const a = this.linkedAudio(c);
+    if (a) { const na = { ...a, id: uid(), start: a.start + (n.start - c.start), link: n.id }; this.doc.audioClips.push(na); n.link = na.id; this.doc.audioChanged(); }
+    this.doc.videoClips.push(n);
+    this.vstrip.selected = n.id;
+    this.doc.touch();
+    this.videoEdited('Clip duplicated');
+  },
+
+  videoToPlayhead() {
+    const c = this.videoTarget();
+    if (!c) return;
+    this.doc.pushUndo();
+    const a = this.linkedAudio(c), shift = this.playhead - c.start;
+    c.start = this.playhead;
+    if (a) { a.start = Math.max(0, a.start + shift); this.doc.audioChanged(); }
+    this.doc.touch();
+    this.videoEdited();
+  },
+
+  videoUnlink() {
+    const c = this.videoTarget();
+    if (!c) return;
+    this.doc.pushUndo();
+    const a = this.linkedAudio(c);
+    if (a) a.link = null;
+    c.link = null;
+    this.doc.touch();
+    this.videoEdited('Sound unlinked - it now moves on its own');
+  },
+
+  videoClipMenu() {
+    const c = this.vstrip && this.vstrip.clip();
+    const s = openSheet({ title: c ? (this.doc.videoSources[c.src] || {}).name || 'Video clip' : 'Video', body: h('div', { class: 'menugrid' },
+      menuItem('Add video…', 'video', () => { s.close(); this.addVideoPick(); }),
+      c ? menuItem('Split at playhead', 'scissors', () => { s.close(); this.videoSplit(); }) : null,
+      c ? menuItem('Transition in…', 'trending-up', () => { s.close(); this.videoTransitionPick('t_in'); }) : null,
+      c ? menuItem('Transition out…', 'trending-down', () => { s.close(); this.videoTransitionPick('t_out'); }) : null,
+      c ? menuItem('Dissolve into the next clip', 'copy', () => { s.close(); this.videoDissolveNext(); }) : null,
+      c ? menuItem(c.fit === 'fill' ? 'Fit inside the canvas' : 'Fill the canvas (crop)', 'maximize', () => { s.close(); this.videoFitToggle(); }) : null,
+      c ? menuItem(c.hide ? 'Show' : 'Hide', 'eye-off', () => { s.close(); this.videoHide(); }) : null,
+      c ? menuItem('Start at playhead', 'skip-back', () => { s.close(); this.videoToPlayhead(); }) : null,
+      c ? menuItem('Duplicate clip', 'copy', () => { s.close(); this.videoDuplicate(); }) : null,
+      c && c.link ? menuItem('Unlink its sound', 'audio-lines', () => { s.close(); this.videoUnlink(); }) : null,
+      c ? menuItem('Delete clip', 'trash-2', () => { s.close(); this.videoDelete(); }) : null,
+      menuItem(this.videoBox && !this.videoBox.hidden ? 'Hide video strip' : 'Show video strip', 'film', () => { s.close(); this.toggleVideoStrip(); }),
+    ), buttons: [] });
+    s.body.append(h('div', { class: 'note' }, 'Drag a clip to move it (it snaps to frames, the playhead and other clips; its sound moves with it). Drag its ends to trim. ' +
+      'When a clip is selected, drag the white squares on its top corners to set how long its transitions last. Hold a clip for this menu.'));
+  },
+
   // ---------------------------------------------------------------- playhead + time-based playback with sound
   seek(t) {
     const d = this.doc;
@@ -700,7 +1215,7 @@ Object.assign(App.prototype, {
   async play() {
     const d = this.doc;
     const total = d.animated ? d.timelineEnd() : 0;
-    if (!d.animated || (d.frames.length < 2 && !AU.hasAudio(d)) || total <= 0) { toast('Add at least 2 frames (with a delay) to play'); return; }
+    if (!d.animated || (d.frames.length < 2 && !AU.hasAudio(d) && !d.videoClips.length) || total <= 0) { toast('Add at least 2 frames (with a delay) to play'); return; }
     d.capture();
     const st = d.frameStarts();
     this.syncPlayhead();
@@ -739,6 +1254,13 @@ Object.assign(App.prototype, {
         this.view.requestRender();
         markFrame(i);
       }
+      if (d.videoClips.length) {
+        d.videoTime = now;
+        V.syncTo(d, now, true);
+        this.view.videoTick = (this.view.videoTick || 0) + 1;
+        this.view.requestRender();
+        if (this.vstrip && !this.videoBox.hidden) this.vstrip.draw();
+      }
       if (this.animInfo) this.animInfo.textContent = `${i + 1} / ${d.frames.length} · ${timeText(now)} / ${timeText(tot)}`;
       if (this.astrip && !this.audioBox.hidden) { this.astrip.ensureVisible(now); this.astrip.draw(); }
       this.playRaf = requestAnimationFrame(tick);
@@ -752,6 +1274,7 @@ Object.assign(App.prototype, {
     this.playing = false;
     cancelAnimationFrame(this.playRaf);
     AU.stopPreview();
+    V.pauseAll();
     $('#view').style.pointerEvents = '';
     this.doc.goToFrame(this.doc.currentFrame, false);
     this.changed(false);
@@ -773,6 +1296,13 @@ Object.assign(App.prototype, {
       if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); this.deleteFrames(); return true; }
       if (k === 'Enter') { this.setDelayFromSelect('other'); return true; }
       if (k === 'Insert' || k === '+') { this.newFrame(); return true; }
+    } else if (this.stripFocus === 'video') {
+      const lk = k.toLowerCase();
+      if (lk === 's' && !mod) { this.videoSplit(); return true; }
+      if (lk === 'h' && !mod) { this.videoHide(); return true; }
+      if (lk === 't' && !mod) { this.videoTransitionPick('t_in'); return true; }
+      if (k === 'ArrowLeft' || k === 'ArrowRight') { e.preventDefault(); this.goFrame(d.currentFrame + (k === 'ArrowLeft' ? -1 : 1)); return true; }
+      if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); this.videoDelete(); return true; }
     } else if (this.stripFocus === 'audio') {
       const lk = k.toLowerCase();
       if (lk === 's' && !mod) { this.audioSplit(); return true; }

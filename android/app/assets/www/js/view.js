@@ -591,11 +591,12 @@ export class View {
 
   // ------------------------------------------------------------ drawing the screen
   composite() {
-    if (this._cache.v !== this.doc.version || !this._cache.c) {
+    const key = this.doc.videoClips.length ? `${this.doc.version}|${this.doc.videoTime}|${this.videoTick || 0}` : this.doc.version;
+    if (this._cache.v !== key || !this._cache.c) {
       const hidden = this.doc.layers.filter((l) => l._hide);
       const saved = hidden.map((l) => l.visible);
       hidden.forEach((l) => { l.visible = false; });
-      this._cache = { v: this.doc.version, c: this.doc.composite(null, 1, this._cache.c && this._cache.c.width === this.doc.width && this._cache.c.height === this.doc.height ? this._cache.c : null) };
+      this._cache = { v: key, c: this.doc.composite(null, 1, this._cache.c && this._cache.c.width === this.doc.width && this._cache.c.height === this.doc.height ? this._cache.c : null) };
       hidden.forEach((l, i) => { l.visible = saved[i]; });
     }
     return this._cache.c;

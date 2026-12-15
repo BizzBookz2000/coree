@@ -8,10 +8,10 @@ from PySide6.QtWidgets import (
     QFileDialog, QScrollBar, QApplication,
     QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QToolButton, QComboBox, QLabel,
     QDialog, QFormLayout, QSpinBox, QCheckBox, QDialogButtonBox, QInputDialog, QMenu, QAbstractItemView,
-    QDoubleSpinBox, QSlider, QPushButton, QStackedWidget, QMessageBox, QSizePolicy,
+    QDoubleSpinBox, QSlider, QPushButton, QStackedWidget, QMessageBox, QSizePolicy, QProgressDialog,
 )
 
-from . import animation
+from . import animation, audio
 
 THUMB = QSize(96, 72)
 DELAYS = [("No delay", 0.0), ("0.05 sec", 0.05), ("0.1 sec", 0.1), ("0.2 sec", 0.2), ("0.5 sec", 0.5),
@@ -697,6 +697,380 @@ class AudioStrip(QWidget):
         m.exec(self.mapToGlobal(pos))
 
 
+VCLIP_COLOR = QColor(70, 90, 160)
+
+
+class VideoStrip(QWidget):
+    """Video clips on the same timeline as the frames and the sound (shares the audio strip's zoom and scroll).
+    Drag a clip to move it (snaps to frames, the playhead and other clips), drag its ends to trim, drag the white
+    squares on its top corners to set how long the transitions in / out last. Click empty space to move the
+    playhead."""
+    EDGE = 7
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.selected = None
+        self._drag = None
+        self.setFixedHeight(58)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAcceptDrops(True)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context)
+
+    @property
+    def doc(self):
+        return self.panel.doc
+
+    # shared timeline geometry (the audio strip owns zoom + scroll)
+    def x_of(self, t):
+        return self.panel.audio_strip.x_of(t)
+
+    def t_of(self, x):
+        return self.panel.audio_strip.t_of(x)
+
+    @property
+    def pps(self):
+        return self.panel.audio_strip.pps
+
+    def clip(self, cid=None):
+        cid = cid or self.selected
+        return next((c for c in self.doc.video_clips if c["id"] == cid), None)
+
+    def clip_rect(self, c):
+        return self.x_of(c["start"]), self.x_of(c["start"] + c["out"] - c["in"]), 3, self.height() - 3
+
+    def clip_at(self, x, y):
+        for c in sorted(self.doc.video_clips, key=lambda c: c["start"], reverse=True):  # top-most first
+            x0, x1, _, _ = self.clip_rect(c)
+            if x0 - 2 <= x <= x1 + 2:
+                return c
+        return None
+
+    # ---- painting
+    def paintEvent(self, e):
+        from . import video
+        doc = self.doc
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor(34, 34, 40))
+        if doc.animated:
+            st = doc.frame_starts()
+            pas, total = st[-1], doc.timeline_end()
+            k = 0
+            p.setPen(QColor(60, 66, 84))
+            while pas > 0 and k * pas < max(total, pas) and self.x_of(k * pas) < w and k < 2000:
+                for s0 in st[:-1]:
+                    x = self.x_of(k * pas + s0)
+                    if 0 <= x <= w:
+                        p.drawLine(x, 0, x, 4)
+                k += 1
+            xe = self.x_of(total)
+            if xe < w:
+                p.fillRect(max(0, xe), 0, w - max(0, xe), h, QColor(0, 0, 0, 70))
+                p.setPen(QPen(QColor(230, 90, 90), 1, Qt.DashLine))
+                p.drawLine(xe, 0, xe, h)
+        if not doc.video_clips:
+            p.setPen(QColor(150, 150, 158))
+            p.drawText(QRect(8, 0, w - 16, h), Qt.AlignVCenter | Qt.AlignLeft,
+                       "🎬  No video yet - click  Add Video…  or drop a video file (MP4, MOV…) here. "
+                       "It plays under your layers, so text and drawings sit on top.")
+        f = p.font()
+        f.setPointSizeF(max(7.0, f.pointSizeF() - 1.0))
+        p.setFont(f)
+        for c in sorted(doc.video_clips, key=lambda c: c["start"]):
+            x0, x1, y0, y1 = self.clip_rect(c)
+            if x1 < 0 or x0 > w:
+                continue
+            sel = c["id"] == self.selected
+            base = CLIP_MUTED if c.get("hide") else VCLIP_COLOR
+            p.setPen(Qt.NoPen)
+            p.setBrush(base if sel else base.darker(125))
+            p.drawRoundedRect(x0, y0, max(3, x1 - x0), y1 - y0, 4, 4)
+            # filmstrip thumbnails
+            th = y1 - y0 - 6
+            src = doc.video_sources.get(c["src"])
+            if src and video.has_proxy(c["src"]) and th > 8:
+                tw = max(8, int(th * src["w"] / max(1, src["h"])))
+                p.save()
+                p.setClipRect(QRect(x0 + 2, y0 + 3, max(0, x1 - x0 - 4), th))
+                x = x0 + 2
+                if x < -tw:
+                    x += ((-tw - x) // tw) * tw
+                while x < min(x1, w):
+                    img = video.thumb(c["src"], c["in"] + (x - x0) / self.pps)
+                    if img is not None:
+                        p.setOpacity(0.45 if c.get("hide") else 0.9)
+                        p.drawImage(QRect(x, y0 + 3, tw, th), img)
+                    x += tw + 1
+                p.restore()
+            # transitions as shaded corners, with handles when selected
+            L = c["out"] - c["in"]
+            ti, to = c.get("t_in") or {}, c.get("t_out") or {}
+            xi = self.x_of(c["start"] + (ti.get("dur", 0) if ti.get("type", "none") != "none" else 0))
+            xo = self.x_of(c["start"] + L - (to.get("dur", 0) if to.get("type", "none") != "none" else 0))
+            p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+            p.setBrush(QColor(0, 0, 0, 110))
+            if xi > x0:
+                p.drawPolygon(QPolygon([QPoint(x0, y0), QPoint(xi, y0), QPoint(x0, y1)]))
+            if xo < x1:
+                p.drawPolygon(QPolygon([QPoint(xo, y0), QPoint(x1, y0), QPoint(x1, y1)]))
+            if sel:
+                p.setBrush(QColor(255, 255, 255))
+                p.drawRect(xi - 4, y0, 8, 8)
+                p.drawRect(xo - 4, y0, 8, 8)
+            # label
+            p.setPen(QColor(255, 255, 255))
+            name = src["name"] if src else "?"
+            bits = []
+            if ti.get("type", "none") != "none":
+                bits.append("in: " + video.TRANSITION_NAMES.get(ti["type"], ti["type"]))
+            if to.get("type", "none") != "none":
+                bits.append("out: " + video.TRANSITION_NAMES.get(to["type"], to["type"]))
+            label = ("🙈 " if c.get("hide") else "") + ("🔗 " if c.get("link") else "") + name + \
+                ("   " + " · ".join(bits) if bits else "")
+            p.fillRect(QRect(x0 + 3, y1 - 15, min(p.fontMetrics().horizontalAdvance(label) + 8, max(0, x1 - x0 - 6)), 13),
+                       QColor(0, 0, 0, 120))
+            p.drawText(QRect(x0 + 6, y1 - 15, max(0, x1 - x0 - 10), 13), Qt.AlignLeft | Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(label, Qt.ElideRight, max(0, x1 - x0 - 10)))
+            if sel:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor("#ffcc33"), 2))
+                p.drawRoundedRect(x0, y0, max(3, x1 - x0), y1 - y0, 4, 4)
+        x = self.x_of(self.panel.playhead)
+        p.setPen(QPen(QColor(255, 80, 80), 2))
+        p.drawLine(x, 0, x, h)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(90, 140, 220), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(0, 0, w - 1, h - 1)
+        p.end()
+
+    # ---- snapping: frames (every loop), the playhead, other video and sound clips
+    def _snap(self, t, exclude=None, alt=False):
+        if alt:
+            return t
+        cands = [0.0, self.panel.playhead]
+        if self.doc.animated:
+            st = self.doc.frame_starts()
+            pas, end = st[-1], max(self.doc.timeline_end(), st[-1]) + 30
+            k = 0
+            while pas > 0 and k * pas <= end and k < 400:
+                cands += [k * pas + s0 for s0 in st]
+                k += 1
+        for c in self.doc.video_clips:
+            if c["id"] != exclude:
+                cands += [c["start"], c["start"] + c["out"] - c["in"]]
+        for c in self.doc.audio_clips:
+            if c.get("link") != exclude:
+                cands += [c["start"], c["start"] + self.doc.clip_length(c)]
+        best = min(cands, key=lambda s: abs(s - t))
+        return best if abs(best - t) * self.pps <= 8 else t
+
+    def _handles(self, c):
+        L = c["out"] - c["in"]
+        ti, to = c.get("t_in") or {}, c.get("t_out") or {}
+        xi = self.x_of(c["start"] + (ti.get("dur", 0) if ti.get("type", "none") != "none" else 0))
+        xo = self.x_of(c["start"] + L - (to.get("dur", 0) if to.get("type", "none") != "none" else 0))
+        return xi, xo
+
+    # ---- mouse
+    def mousePressEvent(self, e):
+        self.setFocus()
+        x, y = e.position().x(), e.position().y()
+        c = self.clip_at(x, y)
+        if e.button() != Qt.LeftButton:
+            if c:
+                self.selected = c["id"]
+                self.panel._video_selection_changed()
+            return
+        if c is None:
+            self.selected = None
+            self.panel._video_selection_changed()
+            self._drag = {"mode": "scrub"}
+            self.panel.seek(self.t_of(x))
+            return
+        was_sel = self.selected == c["id"]
+        self.selected = c["id"]
+        self.panel._video_selection_changed()
+        x0, x1, y0, y1 = self.clip_rect(c)
+        xi, xo = self._handles(c)
+        if was_sel and y <= y0 + 10 and abs(x - xi) <= 6:
+            mode = "t_in"
+        elif was_sel and y <= y0 + 10 and abs(x - xo) <= 6:
+            mode = "t_out"
+        elif abs(x - x0) <= self.EDGE:
+            mode = "trim_l"
+        elif abs(x - x1) <= self.EDGE:
+            mode = "trim_r"
+        else:
+            mode = "move"
+        import copy as _copy
+        self._drag = {"mode": mode, "x": x, "orig": _copy.deepcopy(c), "undo": False, "clip": c,
+                      "aorig": _copy.deepcopy(self.panel.linked_audio(c))}
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        x, y = e.position().x(), e.position().y()
+        d = self._drag
+        if not d:
+            c = self.clip_at(x, y)
+            cur = Qt.ArrowCursor
+            if c:
+                x0, x1, y0, _ = self.clip_rect(c)
+                xi, xo = self._handles(c)
+                if c["id"] == self.selected and y <= y0 + 10 and (abs(x - xi) <= 6 or abs(x - xo) <= 6):
+                    cur = Qt.PointingHandCursor
+                elif abs(x - x0) <= self.EDGE or abs(x - x1) <= self.EDGE:
+                    cur = Qt.SizeHorCursor
+                else:
+                    cur = Qt.OpenHandCursor
+            self.setCursor(cur)
+            return
+        if d["mode"] == "scrub":
+            self.panel.seek(self.t_of(x))
+            return
+        if not (e.buttons() & Qt.LeftButton):
+            return
+        c, o = d["clip"], d["orig"]
+        a, ao = self.panel.linked_audio(c), d["aorig"]
+        dt = (x - d["x"]) / self.pps
+        if not d["undo"]:
+            if abs(x - d["x"]) < 3:
+                return
+            import copy as _copy
+            cur, acur = _copy.deepcopy(c), _copy.deepcopy(a)
+            c.clear()
+            c.update(_copy.deepcopy(o))
+            if a is not None:
+                a.clear()
+                a.update(_copy.deepcopy(ao))
+            self.doc.push_undo()
+            c.clear()
+            c.update(cur)
+            if a is not None:
+                a.clear()
+                a.update(acur)
+            d["undo"] = True
+        alt = bool(e.modifiers() & Qt.AltModifier)
+        L = o["out"] - o["in"]
+        src = self.doc.video_sources.get(c["src"], {})
+        src_len = src.get("dur") or o["out"]
+        if d["mode"] == "move":
+            s = max(0.0, o["start"] + dt)
+            s2 = self._snap(s, c["id"], alt)
+            if s2 == s:
+                e2 = self._snap(s + L, c["id"], alt)
+                s2 = e2 - L if e2 - L >= 0 else s
+            c["start"] = max(0.0, s2)
+        elif d["mode"] == "trim_l":
+            ns = self._snap(max(0.0, o["start"] + dt), c["id"], alt)
+            ni = max(0.0, min(o["in"] + (ns - o["start"]), o["out"] - 0.1))
+            c["in"] = ni
+            c["start"] = max(0.0, o["start"] + (ni - o["in"]))
+        elif d["mode"] == "trim_r":
+            ne = self._snap(o["start"] + L + dt, c["id"], alt)
+            c["out"] = max(o["in"] + 0.1, min(src_len, o["in"] + ne - o["start"]))
+        elif d["mode"] in ("t_in", "t_out"):
+            tr = c[d["mode"]]
+            if tr.get("type", "none") == "none":
+                tr["type"] = "dissolve"
+            other = c["t_out" if d["mode"] == "t_in" else "t_in"]
+            room = L - (other.get("dur", 0) if other.get("type", "none") != "none" else 0)
+            od = o[d["mode"]].get("dur", 0) if o[d["mode"]].get("type", "none") != "none" else 0
+            tr["dur"] = round(max(0.0, min(room, od + (dt if d["mode"] == "t_in" else -dt))), 3)
+        for k in ("t_in", "t_out"):
+            c[k]["dur"] = min(c[k].get("dur", 0), c["out"] - c["in"])
+        self.panel.sync_linked_audio(c, o, a, ao)
+        self.doc.touch()
+        self.panel._video_edited()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag and self._drag.get("undo"):
+            self.panel.main.update_title()
+            self.panel._sync_scroll()
+        self._drag = None
+
+    def mouseDoubleClickEvent(self, e):
+        c = self.clip_at(e.position().x(), e.position().y())
+        if c:
+            self.selected = c["id"]
+            self.panel.video_transition_dialog()
+
+    def wheelEvent(self, e):
+        self.panel.audio_strip.wheelEvent(e)
+
+    KEYS = {Qt.Key_Delete, Qt.Key_Backspace, Qt.Key_S, Qt.Key_H, Qt.Key_Left, Qt.Key_Right, Qt.Key_Plus,
+            Qt.Key_Equal, Qt.Key_Minus, Qt.Key_T}
+
+    def event(self, e):
+        if e.type() == QEvent.ShortcutOverride and e.key() in self.KEYS and \
+                not (e.modifiers() & ~(Qt.ShiftModifier | Qt.KeypadModifier)):
+            e.accept()
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        p = self.panel
+        if k in (Qt.Key_Delete, Qt.Key_Backspace):
+            p.video_delete()
+        elif k == Qt.Key_S:
+            p.video_split()
+        elif k == Qt.Key_H:
+            p.video_hide()
+        elif k == Qt.Key_T:
+            p.video_transition_dialog()
+        elif k in (Qt.Key_Left, Qt.Key_Right):
+            p.go(p.doc.current_frame + (-1 if k == Qt.Key_Left else 1))
+        elif k in (Qt.Key_Plus, Qt.Key_Equal):
+            p.audio_strip.zoom(1.25)
+        elif k == Qt.Key_Minus:
+            p.audio_strip.zoom(0.8)
+        else:
+            super().keyPressEvent(e)
+
+    # ---- drop video files here
+    def dragEnterEvent(self, e):
+        from . import video
+        if e.mimeData().hasUrls() and any(os.path.splitext(u.toLocalFile())[1].lower() in video.VIDEO_EXTS
+                                          for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        t = self.t_of(e.position().x())
+        files = [u.toLocalFile() for u in e.mimeData().urls() if u.toLocalFile()]
+        e.acceptProposedAction()
+        QTimer.singleShot(0, lambda: self.panel.add_video_files(files, t))
+
+    def _context(self, pos):
+        c = self.clip_at(pos.x(), pos.y())
+        m = QMenu(self)
+        m.addAction("Add Video…", self.panel.add_video)
+        if c:
+            self.selected = c["id"]
+            self.update()
+            m.addSeparator()
+            m.addAction("Split at Playhead  (S)", self.panel.video_split)
+            m.addAction("Transitions…  (T)", self.panel.video_transition_dialog)
+            m.addAction("Dissolve Into the Next Clip", self.panel.video_dissolve_next)
+            m.addAction("Fill the Canvas (crop)" if c.get("fit") != "fill" else "Fit Inside the Canvas",
+                        self.panel.video_fit_toggle)
+            m.addAction("Show  (H)" if c.get("hide") else "Hide  (H)", self.panel.video_hide)
+            m.addAction("Move Start to Playhead", self.panel.video_to_playhead)
+            m.addAction("Duplicate Clip", self.panel.video_duplicate)
+            if c.get("link"):
+                m.addAction("Unlink Its Sound", self.panel.video_unlink)
+            m.addAction("Delete Clip  (Del)", self.panel.video_delete)
+        m.addSeparator()
+        m.addAction("Zoom to Fit", self.panel.audio_strip.fit)
+        m.exec(self.mapToGlobal(pos))
+
+
 class AudioPreview:
     """Plays the audio mix along with the frames (Qt Multimedia). Quietly does nothing if it isn't available."""
 
@@ -853,6 +1227,13 @@ class AnimationPanel(QWidget):
         self.audio_toggle.setToolTip("Show / hide the audio strip")
         self.audio_toggle.toggled.connect(self._show_audio)
         bar.addWidget(self.audio_toggle)
+        self.video_toggle = QToolButton()
+        self.video_toggle.setText("🎬 Video")
+        self.video_toggle.setCheckable(True)
+        self.video_toggle.setChecked(True)
+        self.video_toggle.setToolTip("Show / hide the video strip")
+        self.video_toggle.toggled.connect(lambda on: self.video_box.setVisible(on))
+        bar.addWidget(self.video_toggle)
         bar.addStretch(1)
         self.info = QLabel("")
         self.info.setStyleSheet("color:#aaa;")
@@ -896,6 +1277,59 @@ class AnimationPanel(QWidget):
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context)
         al.addWidget(self.list)
+
+        # ---- video strip
+        from . import video as _video
+        self.video_box = QWidget()
+        vb = QVBoxLayout(self.video_box)
+        vb.setContentsMargins(0, 0, 0, 0)
+        vb.setSpacing(2)
+        vrow = QHBoxLayout()
+        vrow.setSpacing(3)
+        btn("🎬 Add Video…", "Add a video at the red playhead (MP4, MOV, M4V, MKV, WEBM, AVI…). Its sound goes on the "
+            "audio strip, linked so they move, trim and split together", self.add_video, row=vrow)
+        btn("✂ Split", "Split the video clip at the red playhead (S). Splits its linked sound too", self.video_split,
+            row=vrow)
+        vrow.addSpacing(6)
+        vrow.addWidget(QLabel("In"))
+        self.t_in_combo = QComboBox()
+        self.t_out_combo = QComboBox()
+        for cb in (self.t_in_combo, self.t_out_combo):
+            for key, name in _video.TRANSITIONS:
+                cb.addItem(name, key)
+        self.t_in_combo.setToolTip("Transition at the start of the selected clip")
+        self.t_out_combo.setToolTip("Transition at the end of the selected clip")
+        self.t_in_combo.activated.connect(lambda i: self._set_transition("t_in", self.t_in_combo.itemData(i)))
+        self.t_out_combo.activated.connect(lambda i: self._set_transition("t_out", self.t_out_combo.itemData(i)))
+        vrow.addWidget(self.t_in_combo)
+        vrow.addWidget(QLabel("Out"))
+        vrow.addWidget(self.t_out_combo)
+        self.t_dur = QDoubleSpinBox()
+        self.t_dur.setRange(0.05, 10.0)
+        self.t_dur.setSingleStep(0.25)
+        self.t_dur.setDecimals(2)
+        self.t_dur.setSuffix(" s")
+        self.t_dur.setValue(0.75)
+        self.t_dur.setToolTip("How long new transitions last (drag the white squares on a clip to fine-tune)")
+        self.t_dur.valueChanged.connect(self._t_dur_changed)
+        vrow.addWidget(self.t_dur)
+        btn("⇄ Dissolve", "Dissolve the selected clip into the next one: they overlap and cross-fade",
+            self.video_dissolve_next, row=vrow)
+        self.fit_btn = btn("Fit", "Fit inside the canvas / Fill the canvas (crops the edges)", self.video_fit_toggle,
+                           row=vrow)
+        self.hide_btn = btn("Hide", "Hide / show the selected clip (H)", self.video_hide, row=vrow)
+        btn("🗑", "Delete the selected clip and its linked sound (Delete)", self.video_delete, row=vrow)
+        vrow.addStretch(1)
+        self.video_info = QLabel("")
+        self.video_info.setStyleSheet("color:#aaa;")
+        vrow.addWidget(self.video_info)
+        vb.addLayout(vrow)
+        self.video_strip = VideoStrip(self)
+        self.video_strip.setToolTip("Drag a clip to move it (snaps to frames, the playhead and other clips; Alt = "
+                                    "free), drag its ends to trim, drag the white squares to set transition lengths. "
+                                    "Double-click or T for transitions · S split · H hide · Delete · Space play")
+        vb.addWidget(self.video_strip)
+        al.addWidget(self.video_box)
 
         # ---- audio strip
         self.audio_box = QWidget()
@@ -1044,8 +1478,21 @@ class AnimationPanel(QWidget):
         if self.audio_strip.selected and not self.audio_strip.clip():
             self.audio_strip.selected = None
             self._audio_selection_changed()
+        if self.video_strip.selected and not self.video_strip.clip():
+            self.video_strip.selected = None
+            self._video_selection_changed()
         self._sync_scroll()
         self.audio_strip.update()
+        self._show_video_time()
+
+    def _show_video_time(self):
+        """The canvas shows the video at the playhead."""
+        doc = self.doc
+        if abs(doc.video_time - self.playhead) > 1e-6:
+            doc.video_time = self.playhead
+            if doc.video_clips:
+                self.main.canvas.update()
+        self.video_strip.update()
 
     def _row_changed(self, row):
         if self._updating or row < 0 or self.playing:
@@ -1164,6 +1611,7 @@ class AnimationPanel(QWidget):
         if self.audio_strip.offset != v:
             self.audio_strip.offset = v
             self.audio_strip.update()
+            self.video_strip.update()
 
     def _sync_scroll(self):
         s = self.audio_strip
@@ -1175,6 +1623,7 @@ class AnimationPanel(QWidget):
         s.offset = min(s.offset, mx)
         self.audio_scroll.setValue(s.offset)
         self.audio_scroll.blockSignals(False)
+        self.video_strip.update()
 
     def _audio_selection_changed(self):
         c = self.audio_strip.clip()
@@ -1406,6 +1855,354 @@ class AnimationPanel(QWidget):
             c["start"] = self.playhead
             self._audio_edited()
 
+    # ------------------------------------------------------------ video strip
+    def linked_audio(self, c):
+        lid = c.get("link") if c else None
+        return next((a for a in self.doc.audio_clips if a["id"] == lid), None) if lid else None
+
+    def sync_linked_audio(self, c, o, a, ao):
+        """Keep a video clip's sound lined up after it was moved or trimmed (o / ao = before)."""
+        if a is None or ao is None:
+            return
+        a["start"] = max(0.0, ao["start"] + (c["start"] - o["start"]))
+        a["in"] = max(0.0, ao["in"] + (c["in"] - o["in"]))
+        a["out"] = max(a["in"] + 0.05, ao["out"] + (c["out"] - o["out"]))
+        self.doc.audio_changed()
+
+    def _video_selection_changed(self):
+        c = self.video_strip.clip()
+        for cb, key in ((self.t_in_combo, "t_in"), (self.t_out_combo, "t_out")):
+            cb.setEnabled(c is not None)
+            typ = (c.get(key) or {}).get("type", "none") if c else "none"
+            cb.setCurrentIndex(max(0, cb.findData(typ)))
+        self.fit_btn.setText("Fill" if c and c.get("fit") == "fill" else "Fit")
+        self.hide_btn.setText("Show" if c and c.get("hide") else "Hide")
+        if c:
+            src = self.doc.video_sources.get(c["src"], {})
+            self.video_info.setText("%s  ·  %s – %s" % (src.get("name", "")[:28], time_text(c["start"]),
+                                                       time_text(c["start"] + c["out"] - c["in"])))
+        else:
+            n = len(self.doc.video_clips)
+            self.video_info.setText("%d clip%s" % (n, "" if n == 1 else "s") if n else "")
+        self.video_strip.update()
+
+    def _video_edited(self, msg=None):
+        self.doc.dirty = True
+        self._video_selection_changed()
+        self._sync_scroll()
+        self.audio_strip.update()
+        self.doc.video_time = self.playhead
+        self.main.canvas.update()
+        self.main.update_title()
+        if msg:
+            self.main.statusBar().showMessage(msg, 5000)
+
+    def _video_target(self):
+        c = self.video_strip.clip()
+        if c is None:
+            under = [c for c in self.doc.video_clips if c["start"] <= self.playhead < c["start"] + c["out"] - c["in"]]
+            c = under[-1] if under else (self.doc.video_clips[0] if len(self.doc.video_clips) == 1 else None)
+            if c:
+                self.video_strip.selected = c["id"]
+        if c is None:
+            self.main.statusBar().showMessage("Click a video clip on the video strip first.", 4000)
+        return c
+
+    def add_video(self):
+        from . import video
+        files, _ = QFileDialog.getOpenFileNames(self, "Add video", self.main.settings.value("last_dir", ""),
+                                                video.VIDEO_FILTER)
+        if files:
+            self.add_video_files(files, self.playhead if self.doc.video_clips else 0.0)
+
+    def add_video_files(self, files, start=0.0):
+        from . import video
+        self.stop()
+        doc = self.doc
+        added = 0
+        for f in files:
+            try:
+                info = self.main.busy(video.read_info, f)
+                with open(f, "rb") as fh:
+                    data = fh.read()
+            except Exception as e:
+                QMessageBox.warning(self, "Add video", "Could not read %s\n\n%s" % (os.path.basename(f), e))
+                continue
+            w, h, fps, dur = info
+            if dur <= 0:
+                QMessageBox.warning(self, "Add video", "%s has no length FFmpeg can read." % os.path.basename(f))
+                continue
+            if not added:
+                doc.push_undo()
+                if len(doc.layers) == 1 and not doc.animated and not doc.video_clips and                         (doc.width, doc.height) != (w, h):
+                    nw, nh = w, h
+                    if max(nw, nh) > 3840:
+                        k = 3840.0 / max(nw, nh)
+                        nw, nh = int(nw * k) // 2 * 2, int(nh * k) // 2 * 2
+                    r = QMessageBox.question(self, "Canvas size", "Make the canvas the video's size (%d × %d)?" % (nw, nh))
+                    if r == QMessageBox.Yes:
+                        self.main.match_canvas_to(nw, nh)
+                if not doc.animated:
+                    doc.start_animation()
+                    self.main.anim_dock.show()
+            sid = doc.add_video_source(os.path.basename(f), os.path.splitext(f)[1] or ".mp4", data, info)
+            prog = QProgressDialog("Preparing %s for editing…" % os.path.basename(f), "Cancel", 0, 100, self)
+            prog.setWindowModality(Qt.WindowModal)
+            prog.setMinimumDuration(300)
+
+            def progress(done, total):
+                prog.setValue(int(100 * done / max(1, total)))
+                QApplication.processEvents()
+                return not prog.wasCanceled()
+            try:
+                video.build_proxy(doc, sid, progress)
+            except Exception as e:
+                prog.close()
+                doc.video_sources.pop(sid, None)
+                video.forget(sid)
+                if not isinstance(e, InterruptedError):
+                    QMessageBox.warning(self, "Add video", "Could not read %s\n\n%s" % (os.path.basename(f), e))
+                continue
+            prog.close()
+            c = doc.add_video_clip(sid, dur, start=start)
+            # its sound goes on the audio strip, linked
+            snd = self.main.busy(audio.extract_from_video, f, 0.0, dur)
+            if snd:
+                try:
+                    asid = doc.add_audio_source(os.path.splitext(os.path.basename(f))[0] + " (sound).m4a", ".m4a", snd)
+                    ac = doc.add_audio_clip(asid, min(audio.duration_of(doc, asid), dur), start=start)
+                    ac["link"] = c["id"]
+                    c["link"] = ac["id"]
+                except Exception:
+                    pass
+            start += dur
+            self.video_strip.selected = c["id"]
+            added += 1
+            self.main.settings.setValue("last_dir", os.path.dirname(f))
+        if not added:
+            return
+        self.video_toggle.setChecked(True)
+        self.main.on_frame_changed()
+        self.audio_strip.fit()
+        self._video_edited("Video added - press Space or Play to watch it with your layers on top.")
+
+    def _linked_pairs(self, clips):
+        return [(c, self.linked_audio(c)) for c in clips]
+
+    def video_split(self):
+        doc = self.doc
+        t = self.playhead
+        c = self.video_strip.clip()
+        inside = lambda k: k["start"] < t < k["start"] + k["out"] - k["in"]  # noqa: E731
+        targets = [c] if c and inside(c) else [k for k in doc.video_clips if inside(k)]
+        if not targets:
+            self.main.statusBar().showMessage("Move the red playhead over a video clip (click the strip), then Split.",
+                                              5000)
+            return
+        self.stop()
+        doc.push_undo()
+        right = None
+        for k in targets:
+            a = self.linked_audio(k)
+            r = doc.split_video_clip(k, t)
+            if r is None:
+                continue
+            right = r
+            if a is not None:
+                ar = doc.split_audio_clip(a, t)
+                if ar is not None:
+                    ar["link"] = r["id"]
+                    r["link"] = ar["id"]
+        if right:
+            self.video_strip.selected = right["id"]
+        self._video_edited("Split at %s" % time_text(t))
+
+    def _set_transition(self, key, typ):
+        c = self._video_target()
+        if not c:
+            self._video_selection_changed()
+            return
+        self.stop()
+        self.doc.push_undo()
+        other = c["t_out" if key == "t_in" else "t_in"]
+        room = (c["out"] - c["in"]) - (other.get("dur", 0) if other.get("type", "none") != "none" else 0)
+        cur = c.get(key) or {}
+        dur = cur.get("dur", 0) if cur.get("type", "none") != "none" and cur.get("dur", 0) > 0 else self.t_dur.value()
+        c[key] = {"type": typ, "dur": round(max(0.0, min(room, dur)), 3) if typ != "none" else 0.0}
+        self.doc.touch()
+        self._video_edited("Transition %s: %s" % ("in" if key == "t_in" else "out", self.t_in_combo.itemText(
+            self.t_in_combo.findData(typ))))
+
+    def _t_dur_changed(self, v):
+        c = self.video_strip.clip()
+        if not c:
+            return
+        changed = False
+        for key in ("t_in", "t_out"):
+            if c[key].get("type", "none") != "none":
+                if not changed:
+                    self.doc.push_undo()
+                changed = True
+                c[key]["dur"] = min(v, c["out"] - c["in"])
+        if changed:
+            self.doc.touch()
+            self._video_edited()
+
+    def video_transition_dialog(self):
+        from . import video
+        c = self._video_target()
+        if not c:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Transitions")
+        f = QFormLayout(dlg)
+        combos = {}
+        for key, label in (("t_in", "At the start"), ("t_out", "At the end")):
+            row = QHBoxLayout()
+            cb = QComboBox()
+            for k, n in video.TRANSITIONS:
+                cb.addItem(n, k)
+            cb.setCurrentIndex(max(0, cb.findData((c.get(key) or {}).get("type", "none"))))
+            sp = QDoubleSpinBox()
+            sp.setRange(0.0, max(0.05, c["out"] - c["in"]))
+            sp.setDecimals(2)
+            sp.setSingleStep(0.25)
+            sp.setSuffix(" s")
+            cur = (c.get(key) or {}).get("dur", 0)
+            sp.setValue(cur if cur > 0 else self.t_dur.value())
+            row.addWidget(cb, 1)
+            row.addWidget(sp)
+            f.addRow(label, row)
+            combos[key] = (cb, sp)
+        info_lbl = QLabel("Fade = to / from black · Dissolve = see-through (cross-fades with what's underneath or an "
+                        "overlapping clip) · Wipe = reveal left to right · Slide = slides in from the right / out to "
+                        "the left · Zoom = grows in / shrinks out")
+        info_lbl.setWordWrap(True)
+        info_lbl.setStyleSheet("color:#aaa;")
+        f.addRow(info_lbl)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        f.addRow(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.doc.push_undo()
+        L = c["out"] - c["in"]
+        for key, (cb, sp) in combos.items():
+            typ = cb.currentData()
+            c[key] = {"type": typ, "dur": round(min(sp.value(), L), 3) if typ != "none" else 0.0}
+        if c["t_in"]["dur"] + c["t_out"]["dur"] > L:
+            c["t_out"]["dur"] = max(0.0, L - c["t_in"]["dur"])
+        self.doc.touch()
+        self._video_edited("Transitions set")
+
+    def video_dissolve_next(self):
+        """Overlap the selected clip with the next one and cross-fade between them."""
+        c = self._video_target()
+        if not c:
+            return
+        end = c["start"] + c["out"] - c["in"]
+        later = sorted([k for k in self.doc.video_clips if k is not c and k["start"] >= c["start"] + 0.01],
+                       key=lambda k: k["start"])
+        if not later:
+            self.main.statusBar().showMessage("There's no clip after this one to dissolve into.", 5000)
+            return
+        n = later[0]
+        d = min(self.t_dur.value(), (c["out"] - c["in"]) * 0.5, (n["out"] - n["in"]) * 0.5)
+        self.stop()
+        self.doc.push_undo()
+        shift = (end - d) - n["start"]
+        # move the next clip (and everything after it, with linked sound) so they overlap by d
+        for k in later:
+            a = self.linked_audio(k)
+            k["start"] = max(0.0, k["start"] + shift)
+            if a is not None:
+                a["start"] = max(0.0, a["start"] + shift)
+        n["t_in"] = {"type": "dissolve", "dur": round(d, 3)}
+        self.doc.audio_changed()
+        self.doc.touch()
+        self.video_strip.selected = n["id"]
+        self._video_edited("Dissolve: %.2f s cross-fade into %s" % (d, self.doc.video_sources.get(n["src"], {}).get(
+            "name", "the next clip")))
+
+    def video_fit_toggle(self):
+        c = self._video_target()
+        if c:
+            self.doc.push_undo()
+            c["fit"] = "fit" if c.get("fit") == "fill" else "fill"
+            self.doc.touch()
+            self._video_edited("Video fills the canvas (edges cropped)" if c["fit"] == "fill"
+                               else "Whole video fits inside the canvas")
+
+    def video_hide(self):
+        c = self._video_target()
+        if c:
+            self.doc.push_undo()
+            c["hide"] = not c.get("hide")
+            self.doc.touch()
+            self._video_edited("Clip hidden" if c["hide"] else "Clip shown")
+
+    def video_delete(self):
+        c = self.video_strip.clip()
+        if not c:
+            self.main.statusBar().showMessage("Click a video clip on the video strip first.", 4000)
+            return
+        self.stop()
+        self.doc.push_undo()
+        a = self.linked_audio(c)
+        if a is not None:
+            self.doc.audio_clips.remove(a)
+            self.doc.audio_changed()
+        self.doc.video_clips.remove(c)
+        self.video_strip.selected = None
+        self.doc.touch()
+        self._video_edited("Clip deleted (Ctrl+Z to undo)")
+        self._audio_selection_changed()
+
+    def video_duplicate(self):
+        import copy as _copy
+        import uuid
+        c = self._video_target()
+        if not c:
+            return
+        self.doc.push_undo()
+        n = _copy.deepcopy(c)
+        n.update(id=uuid.uuid4().hex[:10], start=c["start"] + c["out"] - c["in"], link=None)
+        a = self.linked_audio(c)
+        if a is not None:
+            na = dict(a, id=uuid.uuid4().hex[:10], start=a["start"] + (n["start"] - c["start"]), link=n["id"])
+            self.doc.audio_clips.append(na)
+            n["link"] = na["id"]
+            self.doc.audio_changed()
+        self.doc.video_clips.append(n)
+        self.video_strip.selected = n["id"]
+        self.doc.touch()
+        self._video_edited("Clip duplicated")
+
+    def video_to_playhead(self):
+        c = self._video_target()
+        if c:
+            self.doc.push_undo()
+            a = self.linked_audio(c)
+            shift = self.playhead - c["start"]
+            c["start"] = self.playhead
+            if a is not None:
+                a["start"] = max(0.0, a["start"] + shift)
+                self.doc.audio_changed()
+            self.doc.touch()
+            self._video_edited()
+
+    def video_unlink(self):
+        c = self._video_target()
+        if c:
+            self.doc.push_undo()
+            a = self.linked_audio(c)
+            if a is not None:
+                a["link"] = None
+            c["link"] = None
+            self.doc.touch()
+            self._video_edited("Sound unlinked - it now moves on its own")
+
     # ------------------------------------------------------------ playback
     def toggle_play(self):
         if self.playing:
@@ -1417,7 +2214,8 @@ class AnimationPanel(QWidget):
         from . import audio
         doc = self.doc
         total = doc.timeline_end() if doc.animated else 0.0
-        if not doc.animated or (len(doc.frames) < 2 and not audio.has_audio(doc)) or total <= 0:
+        if not doc.animated or (len(doc.frames) < 2 and not audio.has_audio(doc) and not doc.video_clips) \
+                or total <= 0:
             self.main.statusBar().showMessage("Add at least 2 frames (with a delay) to play the animation.", 4000)
             return
         doc.capture_frame()
@@ -1471,6 +2269,10 @@ class AnimationPanel(QWidget):
         self.info.setText("Frame %d of %d  ·  %s / %s" % (i + 1, len(doc.frames), time_text(t), time_text(total)))
         self.audio_strip.ensure_visible(t)
         self.audio_strip.update()
+        doc.video_time = t
+        if doc.video_clips:
+            self.main.canvas.update()
+        self.video_strip.update()
 
     def stop(self):
         """Pause: stays on the frame that's showing."""

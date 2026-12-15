@@ -151,9 +151,10 @@ class Canvas(QWidget):
 
     def composite(self):
         v, img = self._cache
-        if v != self.doc.version or img is None:
+        key = (self.doc.version, round(self.doc.video_time, 4) if self.doc.video_clips else None)
+        if v != key or img is None:
             img = self.doc.composite()
-            self._cache = (self.doc.version, img)
+            self._cache = (key, img)
         return img
 
     def refresh(self):

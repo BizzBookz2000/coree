@@ -169,7 +169,8 @@ export async function encodeImage(canvas, ext, quality = 0.92) {
 }
 
 // ------------------------------------------------------------------ projects (.pie)
-export async function writeProject(doc) {
+/** opts.videoRefs: leave the video files out and just name them (autosave keeps them separately). */
+export async function writeProject(doc, opts = {}) {
   doc.capture();
   const files = {};
   const meta = {
@@ -195,13 +196,25 @@ export async function writeProject(doc) {
     }
     meta.audio = { sources, clips: doc.audioClips };
   }
+  if (doc.videoClips.length) {
+    const sources = [];
+    for (const [sid, src] of Object.entries(doc.usedVideoSources())) {
+      const file = `video/${sid}${src.ext || '.mp4'}`;
+      const entry = { id: sid, name: src.name, ext: src.ext, w: src.w, h: src.h, fps: src.fps, dur: src.dur };
+      if (opts.videoRefs) entry.ref = sid;
+      else { files[file] = [new Uint8Array(await src.blob.arrayBuffer()), { level: 0 }]; entry.file = file; }
+      sources.push(entry);
+    }
+    meta.video = { sources, clips: doc.videoClips };
+  }
   const prev = doc.composite(null, Math.min(1, 512 / Math.max(doc.width, doc.height)));
   files['preview.png'] = [new Uint8Array(await (await canvasToBlob(prev)).arrayBuffer()), { level: 0 }];
   files['project.json'] = strToU8(JSON.stringify(meta, null, 1));
   return zipSync(files, { level: 6 });
 }
 
-export async function readProject(bytes) {
+/** opts.getVideo(sid) -> Blob: where autosaved videos are kept. */
+export async function readProject(bytes, opts = {}) {
   const z = unzipSync(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
   if (!z['project.json']) throw new Error('This is not a CORE E EDITOR project');
   const meta = JSON.parse(strFromU8(z['project.json']));
@@ -237,7 +250,23 @@ export async function readProject(bytes) {
       if (!doc.audioSources[c.src]) continue;
       doc.audioClips.push({ id: c.id || Math.random().toString(16).slice(2, 12), src: c.src, start: +c.start || 0, in: +c.in || 0,
         out: +c.out || 0, gain: c.gain ?? 1, fade_in: +c.fade_in || 0, fade_out: +c.fade_out || 0, mute: !!c.mute,
-        loop: !!c.loop, loop_from: c.loop_from == null ? null : +c.loop_from, len: c.len ? +c.len : null });
+        loop: !!c.loop, loop_from: c.loop_from == null ? null : +c.loop_from, len: c.len ? +c.len : null, link: c.link || null });
+    }
+  }
+  const vi = meta.video;
+  if (vi) {
+    const mime = (ext) => ({ '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.3gp': 'video/3gpp' }[ext] || 'video/mp4');
+    for (const src of vi.sources || []) {
+      let blob = null;
+      if (src.file && z[src.file]) blob = new Blob([z[src.file]], { type: mime(src.ext) });
+      else if (src.ref && opts.getVideo) blob = await opts.getVideo(src.ref);
+      if (blob) doc.videoSources[src.id] = { name: src.name || 'video', ext: src.ext || '.mp4', blob, w: +src.w || 640, h: +src.h || 360, fps: +src.fps || 30, dur: +src.dur || 0 };
+    }
+    const tr = (v) => ({ type: (v && v.type) || 'none', dur: +(v && v.dur) || 0 });
+    for (const c of vi.clips || []) {
+      if (!doc.videoSources[c.src]) continue;
+      doc.videoClips.push({ id: c.id || Math.random().toString(16).slice(2, 12), src: c.src, start: +c.start || 0, in: +c.in || 0,
+        out: +c.out || 0, fit: c.fit || 'fit', t_in: tr(c.t_in), t_out: tr(c.t_out), hide: !!c.hide, link: c.link || null });
     }
   }
   doc.dirty = false;

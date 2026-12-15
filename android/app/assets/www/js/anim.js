@@ -93,14 +93,17 @@ export function loopFramesTo(frames, seconds) {
 
 /** Length of one pass of the exported video in seconds (whole video frames). */
 export function videoPassSeconds(frames, fps) {
+  if (frames.streaming) return frames.seconds;
   const total = frames.reduce((a, f) => a + (f.delay > 0 ? f.delay : 1 / fps), 0);
   return Math.max(1, Math.round(total * fps)) / fps;
 }
 
 async function encodeVideo(frames, key, { fps, repeat, quality, background, doc, sound }, progress) {
-  const w0 = frames[0].canvas.width, h0 = frames[0].canvas.height;
+  const streaming = !!frames.streaming;  // video strip: pictures are made one at a time
+  const w0 = streaming ? frames.width : frames[0].canvas.width, h0 = streaming ? frames.height : frames[0].canvas.height;
   const w = even(w0), h = even(h0);
-  const flat = onBackground(frames, background || '#ffffff', w, h);
+  const flat = streaming ? null : onBackground(frames, background || '#ffffff', w, h);
+  if (streaming) repeat = 1;
   const bitrate = Math.round(w * h * fps * (0.03 + 0.17 * (quality / 100)));
   const h264 = ['mp4', 'mov', 'm4v'].includes(key);
   const big = w * h > 1920 * 1088;
@@ -142,11 +145,17 @@ async function encodeVideo(frames, key, { fps, repeat, quality, background, doc,
     error: (e) => { failure = e; },
   });
   enc.configure(config);
-  const order = timeline(flat, fps, repeat);
+  const order = streaming ? { length: frames.length } : timeline(flat, fps, repeat);
   const dur = Math.round(1e6 / fps);
+  const evenCanvas = streaming && (w !== w0 || h !== h0) ? newCanvas(w, h) : null;
   for (let k = 0; k < order.length; k++) {
     if (failure) throw failure;
-    const vf = new VideoFrame(flat[order[k]].canvas, { timestamp: k * dur, duration: dur });
+    let pic;
+    if (streaming) {
+      pic = await frames.get(k);
+      if (evenCanvas) { const g = evenCanvas.getContext('2d'); g.drawImage(pic, 0, 0); pic = evenCanvas; }
+    } else pic = flat[order[k]].canvas;
+    const vf = new VideoFrame(pic, { timestamp: k * dur, duration: dur });
     enc.encode(vf, { keyFrame: k % (fps * 2) === 0 });
     vf.close();
     while (enc.encodeQueueSize > 8) await sleep(4);
@@ -226,6 +235,18 @@ async function encodeSequence(frames, jpg, background) {
  */
 export async function exportAnimation(frames, key, opts, progress) {
   const o = { fps: 30, repeat: 1, loop: 0, quality: 85, background: '#ffffff', ...opts };
+  if (frames.streaming && !['mp4', 'mov', 'm4v', 'webm', 'mkv'].includes(key)) {
+    // pictures / GIF: make every picture now (the export sheet keeps these short)
+    const list = [];
+    for (let i = 0; i < frames.length; i++) {
+      const c = await frames.get(i);
+      const copy = newCanvas(c.width, c.height);
+      copy.getContext('2d').drawImage(c, 0, 0);
+      list.push({ canvas: copy, delay: 1 / frames.fps });
+      if (progress && progress(i + 1, frames.length * 2) === false) throw new Cancelled('Cancelled');
+    }
+    frames = list;
+  }
   if (key === 'gif') return gifFromFrames(frames, o.loop);
   if (key === 'apng') return encodeApng(frames, o.loop);
   if (key === 'seq_png' || key === 'seq_jpg') return encodeSequence(frames, key === 'seq_jpg', o.background);

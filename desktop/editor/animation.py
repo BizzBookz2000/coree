@@ -164,6 +164,8 @@ def loop_frames_to(frames, seconds):
 
 def video_seconds(frames, fps, repeat=1):
     """Exact length of the exported video (frames are rounded to whole video frames)."""
+    if getattr(frames, "streaming", False):
+        return len(frames) / float(fps)
     t, prev, n = 0.0, 0, 0
     for _, d in frames:
         t += max(d, 0.0)
@@ -282,12 +284,17 @@ def export_animation(frames, path, key, loop=0, fps=30, repeat=1, background="#f
         cmd += _audio_args(key) + ["-shortest"]
     cmd += [path]
     # frames per image from the running total, so rounding never drifts the overall timing
+    streaming = getattr(frames, "streaming", False)
     counts, t, prev = [], 0.0, 0
-    for _, d in frames:
-        t += max(d, 0.0)
-        end = max(prev + 1, int(round(t * fps)))
-        counts.append(end - prev)
-        prev = end
+    if streaming:  # one picture per video frame, made on demand
+        counts = [1] * len(frames)
+        repeat = 1
+    else:
+        for _, d in frames:
+            t += max(d, 0.0)
+            end = max(prev + 1, int(round(t * fps)))
+            counts.append(end - prev)
+            prev = end
     total_frames = sum(counts) * max(1, repeat)
     errlog = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errlog, **_popen_kwargs())
@@ -295,9 +302,17 @@ def export_animation(frames, path, key, loop=0, fps=30, repeat=1, background="#f
     try:
         cache = {}
         for r in range(max(1, repeat)):
-            for i, ((img, _), n) in enumerate(zip(frames, counts)):
+            for i, n in enumerate(counts):
                 if progress is not None and progress(done, total_frames) is False:
                     raise InterruptedError("Cancelled")
+                if streaming:
+                    arr = _rgba(frames[i][0])
+                    if not alpha_ok:
+                        arr = _flatten_rgba(arr, background)
+                    proc.stdin.write(arr.tobytes())
+                    done += 1
+                    continue
+                img = frames[i][0]
                 if i not in cache:
                     arr = _rgba(img)
                     if not alpha_ok:

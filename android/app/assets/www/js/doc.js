@@ -73,6 +73,10 @@ export class Doc {
     this.audioSources = {};    // sid -> {name, ext, data: Uint8Array}
     this.audioClips = [];      // [{id, src, start, in, out, gain, fade_in, fade_out, mute}]
     this.audioVersion = 0;
+    // video strip: imported videos play under the layers (above the bottom layer)
+    this.videoSources = {};    // sid -> {name, ext, blob, w, h, fps, dur}
+    this.videoClips = [];      // [{id, src, start, in, out, fit, t_in: {type, dur}, t_out, hide, link}]
+    this.videoTime = 0;        // timeline time the canvas shows the video at (the playhead)
     this.undoStack = [];
     this.redoStack = [];
     this.version = 0;          // bumps on any visible change
@@ -124,6 +128,7 @@ export class Doc {
       w: this.width, h: this.height, layers: this.layers.map((l) => l.clone()), active: this.active,
       frames: JSON.parse(JSON.stringify(this.frames)), cf: this.currentFrame, loop: this.loop,
       clips: JSON.parse(JSON.stringify(this.audioClips)),
+      vclips: JSON.parse(JSON.stringify(this.videoClips)),
     };
   }
 
@@ -135,6 +140,7 @@ export class Doc {
     this.frames = JSON.parse(JSON.stringify(s.frames));
     this.currentFrame = s.cf;
     this.loop = s.loop;
+    this.videoClips = JSON.parse(JSON.stringify(s.vclips || []));
     if (JSON.stringify(s.clips) !== JSON.stringify(this.audioClips)) {
       this.audioClips = JSON.parse(JSON.stringify(s.clips));
       this.audioVersion++;
@@ -254,7 +260,9 @@ export class Doc {
   }
 
   /** Draw the visible layers. `states` = {uid: state} overrides (used for other animation frames). */
-  composite(states = null, scale = 1, target = null, background = null) {
+  composite(states = null, scale = 1, target = null, background = null, videoT = -1) {
+    if (videoT != null && videoT < 0) videoT = this.videoTime;
+    let drawVideo = videoT != null && this.videoClips.length > 0 && Doc.videoRender != null;
     const w = Math.max(1, Math.round(this.width * scale)), h = Math.max(1, Math.round(this.height * scale));
     const c = target || newCanvas(w, h);
     const g = c.getContext('2d');
@@ -275,11 +283,20 @@ export class Doc {
       g.globalAlpha = o;
       g.globalCompositeOperation = BLENDS[l.blend] || 'source-over';
       g.drawImage(l.canvas, x, y);
+      if (drawVideo && l === this.layers[0]) { this._drawVideo(g, videoT); drawVideo = false; }
     }
+    if (drawVideo) this._drawVideo(g, videoT);
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.globalAlpha = 1;
     g.globalCompositeOperation = 'source-over';
     return c;
+  }
+
+  _drawVideo(g, t) {
+    g.save();
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    try { Doc.videoRender(g, this, t); } finally { g.restore(); }
   }
 
   crop(x, y, w, h) {
@@ -464,7 +481,43 @@ export class Doc {
   timelineEnd() {
     const p = this.animated ? this.totalDuration() : 0;
     if (this.loop > 0) return p * this.loop;
-    return Math.max(p, this.audioEnd());
+    return Math.max(p, this.audioEnd(), this.videoEnd());
+  }
+
+  // ------------------------------------------------------------ video strip (caller pushes undo first)
+  videoEnd() { return this.videoClips.reduce((m, c) => (c.hide ? m : Math.max(m, c.start + c.out - c.in)), 0); }
+
+  addVideoSource(name, ext, blob, info) {
+    const sid = Math.random().toString(16).slice(2, 14).padEnd(12, '0');
+    this.videoSources[sid] = { name, ext: (ext || '').toLowerCase(), blob, w: info.w, h: info.h, fps: info.fps || 30, dur: info.dur };
+    return sid;
+  }
+
+  addVideoClip(sid, length, start = 0, srcIn = 0) {
+    const c = { id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), src: sid, start: Math.max(0, start), in: Math.max(0, srcIn),
+      out: Math.max(0, srcIn) + Math.max(0.05, length), fit: 'fit', t_in: { type: 'none', dur: 0 }, t_out: { type: 'none', dur: 0 }, hide: false, link: null };
+    this.videoClips.push(c);
+    this.touch();
+    return c;
+  }
+
+  splitVideoClip(c, t) {
+    const len = c.out - c.in, cut = t - c.start;
+    if (cut <= 0.02 || cut >= len - 0.02) return null;
+    const right = JSON.parse(JSON.stringify(c));
+    Object.assign(right, { id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: c.in + cut, link: null, t_in: { type: 'none', dur: 0 } });
+    right.t_out.dur = Math.min(right.t_out.dur, len - cut);
+    c.out = c.in + cut;
+    c.t_out = { type: 'none', dur: 0 };
+    c.t_in.dur = Math.min(c.t_in.dur, cut);
+    this.videoClips.splice(this.videoClips.indexOf(c) + 1, 0, right);
+    this.touch();
+    return right;
+  }
+
+  usedVideoSources() {
+    const used = new Set(this.videoClips.map((c) => c.src));
+    return Object.fromEntries(Object.entries(this.videoSources).filter(([k]) => used.has(k)));
   }
 
   /** Length of a clip on the timeline: a looping clip repeats until the end (or for its own set length). */
@@ -508,7 +561,7 @@ export class Doc {
       let sp = Doc.clipSrcTime(c, cut);
       const lf = c.loop_from == null ? c.in : c.loop_from;
       if (c.out - sp < 0.02) sp = lf;
-      const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: sp, loop_from: lf,
+      const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: sp, loop_from: lf, link: null,
         len: c.len ? len - cut : null, fade_in: 0, fade_out: Math.min(c.fade_out, len - cut) };
       c.loop_from = lf;
       c.len = cut;
@@ -518,7 +571,7 @@ export class Doc {
       this.audioChanged();
       return right;
     }
-    const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: c.in + cut, fade_in: 0,
+    const right = { ...c, id: Math.random().toString(16).slice(2, 12).padEnd(10, '0'), start: t, in: c.in + cut, link: null, fade_in: 0,
       fade_out: Math.min(c.fade_out, len - cut) };
     c.out = c.in + cut;
     c.fade_out = 0;
@@ -611,12 +664,14 @@ export class Doc {
     return i === this.currentFrame ? this.liveStates() : this.frames[i].states;
   }
 
-  renderFrame(i, scale = 1, target = null, background = null) {
-    if (!this.frames.length) return this.composite(null, scale, target, background);
-    return this.composite(this.frameStates(i), scale, target, background);
+  renderFrame(i, scale = 1, target = null, background = null, videoT = null) {
+    if (!this.frames.length) return this.composite(null, scale, target, background, videoT);
+    return this.composite(this.frameStates(i), scale, target, background, videoT);
   }
 
   totalDuration() {
     return this.frames.reduce((s, f) => s + Math.max(0, f.delay), 0);
   }
 }
+
+Doc.videoRender = null;  // set by video.js users: fn(ctx, doc, t) draws the video strip at time t

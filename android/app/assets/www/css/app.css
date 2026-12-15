@@ -248,3 +248,9 @@ textarea { resize: vertical; width: 100%; }
 .proj .pname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proj .pname small { display: block; color: var(--dim); font-size: 11px; }
 @media (max-height: 560px) { .astrip { height: 56px; } }
+
+/* ---------- 1.2: video strip */
+.videobox { border-top: 1px solid #000; margin-top: 4px; padding-top: 4px; }
+.videobox[hidden] { display: none !important; }
+.vstrip { display: block; width: 100%; height: 56px; border-radius: 6px; touch-action: none; outline: none; }
+@media (max-height: 560px) { .vstrip { height: 46px; } }

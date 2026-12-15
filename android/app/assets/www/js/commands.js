@@ -8,6 +8,7 @@ import * as S from './selection.js';
 import * as F from './files.js';
 import * as A from './anim.js';
 import * as AU from './audio.js';
+import * as V from './video.js';
 import './strip.js';
 import { renderText, DEFAULT_TEXT, BUILTIN_FONTS } from './text.js';
 import {
@@ -52,6 +53,7 @@ Object.assign(App.prototype, {
 
   setDocument(doc) {
     this.stopPlay();
+    if (this.doc && this.doc !== doc) V.forget();
     this.doc = doc;
     this.setSelection(null);
     this.selFrames.clear();
@@ -60,6 +62,9 @@ Object.assign(App.prototype, {
     this.view.fit();
     this.changed(false);
     if (doc.animated) this.toggleAnimBar(true);
+    // strip pictures for a project's videos
+    const sids = Object.keys(doc.usedVideoSources());
+    if (sids.length) (async () => { for (const sid of sids) { await V.makeThumbs(doc, sid).catch(() => {}); if (this.vstrip) this.vstrip.draw(); } this.showVideoTime(); })();
   },
 
   commit(msg) {
@@ -829,6 +834,8 @@ Object.assign(App.prototype, {
       menuItem('Reverse frames', 'repeat', () => { s.close(); this.reverseFrames(); }),
       menuItem('Same delay for all…', 'list', () => { s.close(); this.allDelays(); }),
       menuItem('Select all frames', 'check', () => { s.close(); this.doc.frames.forEach((_, i) => this.selFrames.add(i)); this.renderFrames(); }),
+      menuItem('Add video…', 'video', () => { s.close(); this.addVideoPick(); }),
+      menuItem('Video options', 'film', () => { s.close(); this.videoClipMenu(); }),
       menuItem('Add sound…', 'music', () => { s.close(); this.addAudioPick(); }),
       menuItem('Sound options', 'audio-lines', () => { s.close(); this.audioClipMenu(); }),
       menuItem('Move frame(s) to start', 'skip-back', () => { s.close(); this.moveFrames(this.selectedFrames(), 0); }),
@@ -904,9 +911,14 @@ Object.assign(App.prototype, {
     try {
       prog.set(0.02, 'Drawing frames…');
       await nextFrame();
-      let frames = A.collectFrames(d, st.size / 100);
-      let repeat = st.repeat;
-      if (st.sound && st.loopToSound && kind === 'video' && d.animated && AU.hasAudio(d)) {
+      const hasVideo = d.animated && d.videoClips.some((c) => !c.hide);
+      let frames, repeat = st.repeat;
+      if (hasVideo) {  // video clips: one picture every 1/fps of the whole timeline, made one at a time
+        d.capture();
+        frames = V.timelineFrames(d, kind === 'video' ? st.fps : Math.min(st.fps, 12), st.size / 100, d.timelineEnd(), kind === 'video' ? st.bg : null);
+        repeat = 1;
+      } else frames = A.collectFrames(d, st.size / 100);
+      if (!hasVideo && st.sound && st.loopToSound && kind === 'video' && d.animated && AU.hasAudio(d)) {
         frames = A.loopFramesTo(frames, Math.max(d.audioEnd(), frames.reduce((a, f) => a + Math.max(0, f.delay), 0)));
         repeat = 1;
       }
@@ -1207,8 +1219,16 @@ Object.assign(App.prototype, {
   async doAutosave() {
     if (this.playing) return;
     try {
-      const bytes = await F.writeProject(this.doc);
-      await F.kvSet('autosave', { bytes, name: this.doc.name, savedAs: this.doc.savedAs, dirty: this.doc.dirty, time: Date.now() });
+      // videos are kept once, on their own; the autosave just names them
+      this.savedVideos = this.savedVideos || new Set();
+      for (const [sid, src] of Object.entries(this.doc.usedVideoSources())) {
+        if (!this.savedVideos.has(sid)) { await F.kvSet('video:' + sid, src.blob); this.savedVideos.add(sid); }
+      }
+      const bytes = await F.writeProject(this.doc, { videoRefs: true });
+      await F.kvSet('autosave', { bytes, name: this.doc.name, savedAs: this.doc.savedAs, dirty: this.doc.dirty, time: Date.now(),
+        videos: Object.keys(this.doc.usedVideoSources()) });
+      // drop videos the autosave no longer uses
+      for (const sid of [...this.savedVideos]) if (!this.doc.videoSources[sid]) { F.kvDel('video:' + sid); this.savedVideos.delete(sid); }
     } catch (e) { console.warn('autosave failed', e); }
   },
 
@@ -1224,6 +1244,7 @@ Object.assign(App.prototype, {
         ['Open video as frames', 'video', () => this.openVideoPick()],
         ['Save / Share…', 'save', () => this.showSave()],
         ['Export animation / video', 'clapperboard', () => this.showExportAnim()],
+        ['Add video to the strip…', 'video', () => this.addVideoPick()],
         ['Add sound to the animation…', 'music', () => this.addAudioPick()],
         ['Save the selected layer…', 'download', () => this.showSave(true)],
       ]],
@@ -1323,6 +1344,7 @@ Object.assign(App.prototype, {
       '<b>Colors:</b> the two swatches at the top. Tap the big one to create a color or type a code. Pick color takes one from the picture. Extract colors builds a palette from the picture. Tap a saved color to reuse it; hold it for more. Holding still with the Brush picks up the color under your finger.',
       '<b>Animation:</b> the film button. + frame copies the current frame; then move, show/hide or fade layers. The copy button next to it duplicates the frame AND its layers, so you can paint the new frame separately. Tween fills in the in-between frames. Set delays, tap Play, then Export as GIF, MP4, MOV, WEBM and more.',
       '<b>Moving frames:</b> hold a frame for a moment (or drag it up first), then drag it along the strip and let go - it snaps into place. A quick sideways swipe just scrolls. Hold a frame to pick several and drag them together. Double-tap a frame to set its delay.',
+      '<b>Video:</b> in the Animation bar tap <b>Add video</b>. It plays under your layers (text and drawings sit on top) and its sound goes on the audio strip, linked. Drag a clip to move it, drag its ends to trim, split at the red playhead, pick a transition in / out (Fade, Dissolve, Wipe, Slide, Zoom), or Dissolve into the next clip. Everything goes into exports.',
       '<b>Sound:</b> in the Animation bar tap <b>Add sound</b>. Drag a clip to move it (it snaps to frames), drag its ends to trim, tap the ruler to move the red playhead, then split, fade in / out, raise or lower the volume. The loop button repeats a clip until the end (drag its right end to set how long, the yellow marker to set the loop point). With the frames on Loop forever they keep repeating while the sound plays, and exports can keep looping them until the sound ends. Sound goes into MP4, MOV, WEBM and MKV exports.',
       '<b>Saving:</b> the save button. Gallery, Files, or Share. A Project (.pie) keeps your layers, frames and sound and opens on the Windows and Mac versions too. Every picture or movie you save also keeps an editable copy in Menu → My projects, and opening that file again offers the project. Your work is also kept automatically if you leave the app.',
     ].filter(Boolean).map(g).join('')}</div>`;

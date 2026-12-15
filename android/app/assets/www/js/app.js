@@ -17,7 +17,7 @@ import {
 } from './util.js';
 
 export const APP_NAME = 'CORE E EDITOR';
-export const APP_VERSION = '1.1.1';
+export const APP_VERSION = '1.2.0';
 export const COPYRIGHT = '© 2026 Corey T. Lawson for ILLAHTAINMENT. All rights reserved.';
 
 // key, label, icon, hint
@@ -95,7 +95,8 @@ class App {
     const saved = await F.kvGet('autosave');
     if (saved && saved.bytes && !(window.__incoming && window.__incoming.length)) {
       try {
-        const doc = await F.readProject(saved.bytes);
+        const doc = await F.readProject(saved.bytes, { getVideo: (sid) => F.kvGet('video:' + sid) });
+        this.savedVideos = new Set(saved.videos || []);
         doc.name = saved.name || 'Untitled';
         doc.savedAs = saved.savedAs || null;
         this.setDocument(doc);
@@ -507,14 +508,17 @@ class App {
         tb('chevron-right', 'Move frame right (or drag the frame up, along, and back down)', () => this.moveFrame(1)),
         h('button', { class: 'chip', onclick: () => this.tween() }, 'Tween'),
         this.delaySel, this.loopSel, this.animInfo,
+        tb('film', 'Show / hide the video strip', () => this.toggleVideoStrip()),
         tb('audio-lines', 'Show / hide the audio strip', () => this.toggleAudioStrip()),
         tb('ellipsis-vertical', 'More', () => this.animMenu()),
         h('button', { class: 'chip primary', html: icon('clapperboard') + 'Export', onclick: () => this.showExportAnim() })),
         h('div', { id: 'frames' }),
+        this.buildVideoStrip(),
         this.buildAudioStrip());
-      bar.addEventListener('pointerdown', (e) => { this.stripFocus = e.target.closest('.audiobox') ? 'audio' : 'frames'; }, true);
+      bar.addEventListener('pointerdown', (e) => { this.stripFocus = e.target.closest('.audiobox') ? 'audio' : e.target.closest('.videobox') ? 'video' : 'frames'; }, true);
     }
     this.syncPlayhead();
+    this.showVideoTime();
     const f = d.frames[d.currentFrame];
     const dval = f ? f.delay : null;
     const known = DELAYS.find(([v]) => Math.abs(v - dval) < 1e-6);
@@ -530,6 +534,7 @@ class App {
     this.animInfo.textContent = d.animated ? `${d.currentFrame + 1} / ${d.frames.length} · ${tt(this.playhead)} / ${tt(d.timelineEnd())}` : '';
     this.playBtn.innerHTML = icon(this.playing ? 'square' : 'play');
     this.audioBox.style.display = d.animated ? '' : 'none';
+    this.videoBox.style.display = d.animated ? '' : 'none';
     this.audioSelChanged();
   }
 

@@ -12,12 +12,14 @@ from PySide6.QtWidgets import (
     QMessageBox, QColorDialog, QInputDialog, QApplication, QWidget, QSizePolicy, QPushButton, QProgressDialog,
 )
 
-from . import APP_NAME, APP_VERSION, COPYRIGHT, imageops, animation, audio
+from . import APP_NAME, APP_VERSION, COPYRIGHT, imageops, animation, audio, video
 from . import selection as sel
 from .animpanel import AnimationPanel, TweenDialog, ExportAnimationDialog, OpenVideoDialog
 from .canvas import Canvas
 from .document import Document, Layer, FMT, blank_image
 from .panels import LayersPanel, ColorPanel, TextDialog, NewImageDialog, AdjustDialog, render_text
+
+Document.video_render = staticmethod(video.preview_render)  # the video strip draws from its preview copies
 
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.jfif *.gif *.tif *.tiff *.bmp *.webp *.ico *.tga);;All files (*)"
 OPEN_FILTER = ("Images, projects & videos (*.pie *.png *.jpg *.jpeg *.jfif *.gif *.tif *.tiff *.bmp *.webp *.ico *.tga "
@@ -355,6 +357,12 @@ class MainWindow(QMainWindow):
         add(m, "Reverse Frames", self.anim_reverse)
         add(m, "Make Frames from Layers", self.anim_frames_from_layers)
         add(m, "Set Delay for All Frames…", self.anim_all_delays)
+        m.addSeparator()
+        add(m, "Add Video to the Strip…", self.anim_panel.add_video, "Ctrl+Shift+V",
+            "Add a video to the video strip at the playhead (its sound goes on the audio strip)")
+        add(m, "Split Video at Playhead", self.anim_panel.video_split)
+        add(m, "Video Transitions…", self.anim_panel.video_transition_dialog)
+        add(m, "Dissolve Into Next Video Clip", self.anim_panel.video_dissolve_next)
         m.addSeparator()
         add(m, "Add Audio…", self.anim_panel.add_audio, None, "Add a sound file to the audio strip at the playhead")
         add(m, "Split Audio at Playhead", self.anim_panel.audio_split)
@@ -1073,6 +1081,7 @@ class MainWindow(QMainWindow):
 
     def set_document(self, doc):
         self.anim_panel.stop()
+        self._prepare_video(doc)
         self.doc = doc
         self.canvas.set_document(doc)
         self.doc.dirty = False
@@ -1080,6 +1089,38 @@ class MainWindow(QMainWindow):
         self.anim_panel.refresh(immediate=True)
         if doc.animated:
             self.anim_dock.show()
+
+    def _prepare_video(self, doc):
+        """Make the preview copies of a project's videos (once per video)."""
+        for sid, src in list(doc.used_video_sources().items()):
+            if video.has_proxy(sid):
+                continue
+            prog = QProgressDialog("Preparing %s…" % src.get("name", "video"), None, 0, 100, self)
+            prog.setWindowModality(Qt.WindowModal)
+            prog.setMinimumDuration(300)
+
+            def progress(done, total):
+                prog.setValue(int(100 * done / max(1, total)))
+                QApplication.processEvents()
+                return True
+            try:
+                video.build_proxy(doc, sid, progress)
+            except Exception as e:
+                QMessageBox.warning(self, "Video", "Couldn't read the video %s:\n%s" % (src.get("name", ""), e))
+            prog.close()
+
+    def match_canvas_to(self, w, h):
+        """Resize a single-layer picture to w x h, keeping its background color (used when adding a video)."""
+        doc = self.doc
+        bg = doc.layers[0].image.pixelColor(0, 0) if doc.layers else QColor("white")
+        img = blank_image(w, h)
+        img.fill(bg)
+        if doc.layers:
+            doc.layers[0].image = img
+            doc.layers[0].x = doc.layers[0].y = 0
+        doc.width, doc.height = w, h
+        doc.touch()
+        self.canvas.fit()
 
     def new_image(self):
         if not self.maybe_save():
@@ -1455,6 +1496,14 @@ class MainWindow(QMainWindow):
                     z.writestr(fname, src["data"], compress_type=zipfile.ZIP_STORED)
                     srcs.append({"id": sid, "name": src["name"], "file": fname, "ext": src["ext"]})
                 meta["audio"] = {"sources": srcs, "clips": doc.audio_clips}
+            if doc.video_clips:
+                vsrcs = []
+                for sid, src in doc.used_video_sources().items():
+                    fname = "video/%s%s" % (sid, src["ext"] or ".mp4")
+                    z.writestr(fname, src["data"], compress_type=zipfile.ZIP_STORED)
+                    vsrcs.append({"id": sid, "name": src["name"], "file": fname, "ext": src["ext"], "w": src["w"],
+                                  "h": src["h"], "fps": src["fps"], "dur": src["dur"]})
+                meta["video"] = {"sources": vsrcs, "clips": doc.video_clips}
             z.writestr("project.json", json.dumps(meta, indent=1))
             z.writestr("preview.png", self._png_bytes(doc.composite()))
         os.replace(tmp, path)
@@ -1498,7 +1547,26 @@ class MainWindow(QMainWindow):
                                                 "fade_out": float(c.get("fade_out", 0)), "mute": bool(c.get("mute")),
                                                 "loop": bool(c.get("loop")),
                                                 "loop_from": None if c.get("loop_from") is None else float(c["loop_from"]),
-                                                "len": float(c["len"]) if c.get("len") else None})
+                                                "len": float(c["len"]) if c.get("len") else None,
+                                                "link": c.get("link")})
+            vi = meta.get("video")
+            if vi:
+                names = set(z.namelist())
+                for src in vi.get("sources", []):
+                    if src.get("file") in names:
+                        doc.video_sources[src["id"]] = {
+                            "name": src.get("name", "video"), "ext": src.get("ext") or os.path.splitext(src["file"])[1],
+                            "data": z.read(src["file"]), "w": int(src.get("w", 640)), "h": int(src.get("h", 360)),
+                            "fps": float(src.get("fps", 30)), "dur": float(src.get("dur", 0))}
+                for c in vi.get("clips", []):
+                    if c.get("src") not in doc.video_sources:
+                        continue
+                    tr = lambda v: {"type": (v or {}).get("type", "none"), "dur": float((v or {}).get("dur", 0))}  # noqa
+                    doc.video_clips.append({"id": c.get("id") or os.urandom(5).hex(), "src": c["src"],
+                                            "start": float(c.get("start", 0)), "in": float(c.get("in", 0)),
+                                            "out": float(c.get("out", 0)), "fit": c.get("fit", "fit"),
+                                            "t_in": tr(c.get("t_in")), "t_out": tr(c.get("t_out")),
+                                            "hide": bool(c.get("hide")), "link": c.get("link")})
         doc.path = path
         return doc
 
@@ -1690,7 +1758,20 @@ class MainWindow(QMainWindow):
         self.anim_panel.stop()
         o = dict(scale=1.0, fps=30, repeat=1, loop=self.doc.loop, quality=85, background="#ffffff")
         o.update({k: v for k, v in opts.items() if v is not None})
-        frames = self.busy(animation.collect_frames, self.doc, o["scale"])
+        has_video = any(not c.get("hide") for c in self.doc.video_clips) and self.doc.animated
+        renderer = None
+        if has_video:
+            # video clips: one picture every 1/fps of the whole timeline, read from the originals at full quality
+            kind0 = animation.FORMAT_BY_KEY[o["key"]][3]
+            if kind0 != "video":
+                o["fps"] = min(o["fps"], 15)
+            self.doc.capture_frame()
+            renderer = video.ExportRenderer(self.doc, o["fps"], o["scale"])
+            self.doc.video_render = renderer
+            frames = video.TimelineFrames(self.doc, o["fps"], o["scale"], self.doc.timeline_end())
+            o["repeat"] = 1
+        else:
+            frames = self.busy(animation.collect_frames, self.doc, o["scale"])
         prog = QProgressDialog("Exporting %s…" % os.path.basename(path), "Cancel", 0, 100, self)
         prog.setWindowModality(Qt.WindowModal)
         prog.setMinimumDuration(400)
@@ -1705,7 +1786,7 @@ class MainWindow(QMainWindow):
         try:
             if o.get("sound") and animation.FORMAT_BY_KEY[o["key"]][3] == "video" and self.doc.animated \
                     and audio.has_audio(self.doc):
-                if o.get("loop_to_sound"):
+                if o.get("loop_to_sound") and not has_video:
                     # loop forever: the frames keep repeating until the sound ends (at least one full pass)
                     frames = animation.loop_frames_to(frames, max(self.doc.audio_end(), sum(d for _, d in frames)))
                     o["repeat"] = 1
@@ -1723,6 +1804,9 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
             prog.close()
+            if renderer is not None:
+                renderer.close()
+                del self.doc.video_render  # back to the preview renderer
             if wav:
                 try:
                     os.remove(wav)
@@ -1789,6 +1873,7 @@ class MainWindow(QMainWindow):
         self.anim_panel.stop()
         if self.maybe_save():
             self.anim_panel.preview.close()
+            video.forget()
             self.settings.setValue("brush_size", self.brush_size)
             self.settings.setValue("tolerance", self.tolerance)
             self.settings.setValue("geometry", self.saveGeometry())
@@ -1826,6 +1911,10 @@ Delete removes, Enter or double-click sets the delay.<br>
 Volume slider or arrow keys. 🔁 Loop repeats a clip until the end (drag its right end for a set length, drag the yellow
 marker to set the loop point). With the frames set to Loop forever they keep repeating for as long as the sound plays,
 and the export option keeps looping them until the sound ends. The sound goes into MP4 / MOV / MKV / WEBM / AVI exports.<br>
+<b>Video</b>: Animation &gt; Add Video to the Strip (or 🎬 Add Video…, or drop a video on the video strip). It plays under your
+layers, so text and drawings sit on top, and its sound goes on the audio strip, linked. Drag clips to move them, drag the ends to
+trim, S splits at the red playhead, pick a transition In / Out (Fade, Dissolve, Wipe, Slide, Zoom) and drag the white squares to set
+how long, ⇄ Dissolve cross-fades into the next clip, Fit / Fill sizes it to the canvas. It all goes into every export.<br>
 <b>Keep it editable</b>: every export also saves a .pie project next to it (File menu option). Opening the exported file
 offers to open the project instead. File &gt; Open Recent lists both.
 Export as animated GIF / WEBP / PNG, or as MP4, MOV, M4V, MKV, AVI, WEBM movies. Open animated GIFs or videos to edit them.<br>
